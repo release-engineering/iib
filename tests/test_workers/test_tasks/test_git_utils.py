@@ -774,7 +774,11 @@ def test_get_gitlab_mr_source_branch_network_error(mock_get):
         (['checking', 'ci_must_pass', 'ci_still_running', 'mergeable'], 'running', None),
         (['conflict'], None, 'Repair MR 123 cannot be merged \\(conflict\\)'),
         (['ci_must_pass'] * 4, None, 'Timed out waiting for repair MR 123'),
-        (['ci_must_pass'], 'failed', 'Repair MR 123 cannot be merged because its pipeline failed'),
+        (
+            ['ci_must_pass'],
+            'failed',
+            'Repair MR 123 cannot be merged because its pipeline did not pass',
+        ),
     ],
 )
 @mock.patch.object(git_utils, 'time')

@@ -743,9 +743,9 @@ def wait_for_mr_to_be_mergeable(mr_details: Dict[str, str], repo_url: str) -> No
         if (
             status == 'ci_must_pass'
             and isinstance(head_pipeline, dict)
-            and head_pipeline.get('status') == 'failed'
+            and head_pipeline.get('status') in {'failed', 'canceled'}
         ):
-            raise IIBError(f'Repair MR {mr_id} cannot be merged because its pipeline failed')
+            raise IIBError(f'Repair MR {mr_id} cannot be merged because its pipeline did not pass')
         time.sleep(min(5, max(0, deadline - time.monotonic())))
 
 
