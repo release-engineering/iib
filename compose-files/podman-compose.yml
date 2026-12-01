@@ -135,7 +135,7 @@ services:
         podman login --authfile ~/.docker/config.json.template -u iib \
           -p iibpassword registry:8443 &&
         pip3 install watchdog[watchmedo] &&
-        watchmedo auto-restart -d ./iib/workers -p '*.py' --recursive \
+        watchmedo auto-restart -d ./iib/workers -p '*.py;**/*.py' --recursive \
           -- celery -A iib.workers.tasks worker --loglevel=info
     environment:
       IIB_DEV: 'true'
