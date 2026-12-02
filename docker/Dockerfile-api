@@ -2,7 +2,7 @@
 # (9.9 as of this pin). Note the `dnf update -y` below still pulls current
 # packages, so the full image is not bit-for-bit reproducible.
 # Keep this digest in lockstep with docker/message_broker/Dockerfile when bumping.
-FROM registry.access.redhat.com/ubi9/ubi@sha256:3c3fa194551e503333f03a017bf418fc1f658545db1e2df1e58ccc67e203c324
+FROM registry.access.redhat.com/ubi9/ubi@sha256:0101e9eef89921460f0a0d35d32eac85f4197b184b7bf110ef49692d48ca5b90
 LABEL maintainer="Red Hat - EXD"
 
 WORKDIR /src
