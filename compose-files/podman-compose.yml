@@ -4,7 +4,7 @@ services:
   # This "service" generates the certificate for the registry. Then,
   # it exits with status code 0.
   minica:
-    image: registry.access.redhat.com/ubi8/go-toolset:latest
+    image: registry.access.redhat.com/ubi9/go-toolset:latest
     command:
       - /bin/sh
       - -c
@@ -37,7 +37,7 @@ services:
         condition: service_completed_successfully
 
   db:
-    image: postgres:18.1
+    image: postgres:18.7
     environment:
       POSTGRES_USER: iib
       POSTGRES_PASSWORD: iib
@@ -50,7 +50,7 @@ services:
       - 11211:11211
 
   rabbitmq:
-    image: rabbitmq:4.2-management
+    image: rabbitmq:4.4.1-management
     environment:
       RABBITMQ_DEFAULT_USER: iib
       RABBITMQ_DEFAULT_PASS: iib
