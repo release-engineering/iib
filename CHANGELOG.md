@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 10.0.1
+
+Tagged `ocp-v10.0.1`.
+
 ### Security
 
 * Redact credentials embedded in URLs from worker logs, error messages, and Celery task
