@@ -5,11 +5,13 @@ import logging
 import hashlib
 import json
 import re
+import subprocess
 
 import pytest
 from unittest import mock
 
 from iib.exceptions import ArtifactNotFoundError, IIBError
+from iib.workers.tasks import containerized_utils
 from iib.workers.tasks.oras_utils import (
     get_oras_artifact,
     push_oras_artifact,
@@ -252,31 +254,130 @@ def test_publish_verified_legacy_binding_checks_original_before_sidecar(tmp_path
         mock_push.assert_not_called()
 
 
-def test_find_existing_artifact_only_accepts_explicit_missing_signal(tmp_path):
-    with mock.patch(
-        'iib.workers.tasks.oras_utils.read_published_index_db_artifact',
-        side_effect=_ArtifactResolutionError('resolution failed'),
-    ), mock.patch(
-        'iib.workers.tasks.oras_utils.get_indexdb_artifact_pullspec', return_value='artifact'
-    ), mock.patch(
-        'iib.workers.tasks.oras_utils.get_oras_artifact',
-        side_effect=ArtifactNotFoundError('missing'),
-    ) as mock_pull:
-        assert find_existing_index_db_artifact('image', str(tmp_path)) is None
-    mock_pull.assert_called_once_with('artifact', str(tmp_path))
+@pytest.fixture
+def target_artifact(monkeypatch, caplog):
+    logger = logging.getLogger('iib.workers.tasks.oras_utils')
+    # Alembic's logging setup can disable this logger during the full test suite.
+    monkeypatch.setattr(logger, 'disabled', False)
+    caplog.set_level(logging.DEBUG, logger=logger.name)
+    caplog.set_level(logging.DEBUG, logger='iib.workers.tasks.utils')
+    conf = _oras_worker_config_minimal(
+        iib_index_db_artifact_registry='quay.io/iib',
+        iib_index_db_artifact_template='{registry}/index-db:{tag}',
+        iib_index_db_artifact_tag_template='idb-{digest}',
+    )
+    monkeypatch.setattr('iib.workers.tasks.oras_utils.get_worker_config', lambda: conf)
+    return 'quay.io/team/index@sha256:' + 'a' * 64, 'quay.io/iib/index-db:idb-' + 'a' * 64
 
 
-def test_find_existing_artifact_propagates_registry_failure(tmp_path):
-    with mock.patch(
-        'iib.workers.tasks.oras_utils.read_published_index_db_artifact',
-        side_effect=_ArtifactResolutionError('resolution failed'),
-    ), mock.patch(
-        'iib.workers.tasks.oras_utils.get_indexdb_artifact_pullspec', return_value='artifact'
-    ), mock.patch(
-        'iib.workers.tasks.oras_utils.get_oras_artifact', side_effect=IIBError('unavailable')
-    ):
-        with pytest.raises(IIBError, match='unavailable'):
-            find_existing_index_db_artifact('image', str(tmp_path))
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+@pytest.mark.parametrize('resolve_not_found', (True, False))
+def test_find_existing_artifact_logs_confirmed_missing_tag(
+    mock_run, target_artifact, tmp_path, caplog, resolve_not_found
+):
+    # Reproduce the double "not found" reported for request 1263527.
+    image, artifact = target_artifact
+    resolve_stderr = (
+        f'Error response from registry: failed to resolve digest: {artifact}: not found'
+    )
+    if not resolve_not_found:
+        resolve_stderr = 'Error: unexpected status code 503'
+    mock_run.side_effect = [
+        subprocess.CompletedProcess([], 1, '', resolve_stderr),
+        subprocess.CompletedProcess(
+            [], 1, '', f'Error response from registry: {artifact}: not found'
+        ),
+    ]
+
+    assert find_existing_index_db_artifact(image, str(tmp_path)) is None
+
+    assert [call.args[0][:3] for call in mock_run.call_args_list] == [
+        ['oras', 'resolve', artifact],
+        ['oras', 'pull', artifact],
+    ]
+    infos = [message for _, level, message in caplog.record_tuples if level == logging.INFO]
+    errors = [message for _, level, message in caplog.record_tuples if level >= logging.ERROR]
+    command_failure_levels = [
+        level for _, level, message in caplog.record_tuples if 'failed with' in message
+    ]
+    if resolve_not_found:
+        assert infos == [f'OCI artifact tag {artifact} not found. Proceeding to create it.']
+        assert errors == []
+        assert command_failure_levels == [logging.DEBUG, logging.DEBUG]
+    else:
+        assert infos == []
+        assert command_failure_levels == [logging.ERROR, logging.DEBUG]
+
+
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_find_existing_artifact_propagates_registry_failure(
+    mock_run, target_artifact, tmp_path, caplog
+):
+    image, artifact = target_artifact
+    mock_run.side_effect = [
+        subprocess.CompletedProcess([], 1, '', f'Error: {artifact}: not found'),
+        subprocess.CompletedProcess([], 1, '', 'Error: unexpected status code 503'),
+    ]
+    with pytest.raises(IIBError, match='Failed to pull OCI artifact'):
+        find_existing_index_db_artifact(image, str(tmp_path))
+    assert any(
+        level == logging.ERROR and 'unexpected status code 503' in message
+        for _, level, message in caplog.record_tuples
+    )
+    assert not [record for record in caplog.records if record.levelno == logging.INFO]
+
+
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_pull_after_failed_resolve_blocks_publication(
+    mock_run, target_artifact, tmp_path, caplog, monkeypatch
+):
+    image, artifact = target_artifact
+    db = tmp_path / 'index.db'
+    db.write_bytes(b'database')
+    mock_run.side_effect = [
+        subprocess.CompletedProcess([], 1, '', f'Error: {artifact}: not found'),
+        subprocess.CompletedProcess([], 0, '', ''),
+    ]
+    monkeypatch.setattr(containerized_utils, 'set_request_state', mock.Mock())
+    push = mock.Mock()
+    monkeypatch.setattr(containerized_utils, 'push_oras_artifact', push)
+
+    with pytest.raises(_ArtifactResolutionError, match='Failed to resolve OCI artifact'):
+        containerized_utils.push_index_db_artifact(
+            request_id=1263527,
+            from_index='quay.io/team/index:v4.17',
+            index_db_path=str(db),
+            operators=[],
+            output_image=image,
+            overwrite_from_index=True,
+            request_type='add',
+            git_commit='b' * 40,
+            configs_tree='c' * 40,
+        )
+
+    push.assert_not_called()
+    assert any(
+        record.levelno == logging.ERROR
+        and artifact in record.message
+        and 'after resolve failed' in record.message
+        for record in caplog.records
+    )
+
+
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_required_input_artifact_not_found_logs_error(mock_run, target_artifact, tmp_path, caplog):
+    image, artifact = target_artifact
+    mock_run.return_value = subprocess.CompletedProcess([], 1, '', f'Error: {artifact}: not found')
+
+    with pytest.raises(_ArtifactResolutionError, match='Failed to resolve OCI artifact'):
+        read_published_index_db_artifact(image, str(tmp_path))
+
+    assert any(
+        record.levelno == logging.ERROR
+        and artifact in record.message
+        and 'not found' in record.message
+        for record in caplog.records
+    )
 
 
 def test_verify_existing_artifact_rejects_producer_or_database_conflicts(tmp_path):
@@ -326,7 +427,9 @@ def test_resolve_oras_manifest_uses_digest_instead_of_tag():
     ) as mock_run:
         assert _resolve_oras_manifest(artifact) == 'quay.io/team/index-db@sha256:' + 'c' * 64
     mock_run.assert_called_once_with(
-        ['oras', 'resolve', artifact], exc_msg=f'Failed to resolve OCI artifact {artifact}'
+        ['oras', 'resolve', artifact],
+        exc_msg=f'Failed to resolve OCI artifact {artifact}',
+        expected_oras_not_found=False,
     )
 
 
@@ -434,6 +537,7 @@ def test_get_oras_artifact_success(mock_run_cmd, mock_mkdtemp, mock_gwc):
     mock_run_cmd.assert_called_once_with(
         ['oras', 'pull', artifact_ref, '-o', '/tmp/test-dir'],
         exc_msg=f'Failed to pull OCI artifact {artifact_ref}',
+        expected_oras_not_found=False,
     )
 
 
@@ -459,6 +563,7 @@ def test_get_oras_artifact_with_auth(
     mock_run_cmd.assert_called_once_with(
         ['oras', 'pull', artifact_ref, '-o', '/tmp/test-dir'],
         exc_msg=f'Failed to pull OCI artifact {artifact_ref}',
+        expected_oras_not_found=False,
     )
 
 
@@ -540,6 +645,7 @@ def test_get_oras_artifact_with_custom_base_dir(mock_run_cmd, mock_mkdtemp, mock
     mock_run_cmd.assert_called_once_with(
         ['oras', 'pull', artifact_ref, '-o', '/tmp/iib-123/iib-oras-abc123'],
         exc_msg=f'Failed to pull OCI artifact {artifact_ref}',
+        expected_oras_not_found=False,
     )
 
 

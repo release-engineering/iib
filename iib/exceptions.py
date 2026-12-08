@@ -12,6 +12,8 @@ class ConfigError(BaseException):
 class IIBError(BaseException):
     """An error was encountered in IIB."""
 
+    oras_resolve_not_found: bool = False
+
 
 class GitLabSourceBranchNotReadyError(IIBError):
     """GitLab has not updated its source branch cache after a successful push."""

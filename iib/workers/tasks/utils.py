@@ -1146,6 +1146,8 @@ def run_cmd(
     params: Optional[Dict[str, Any]] = None,
     exc_msg: Optional[str] = None,
     strict: bool = True,
+    *,
+    expected_oras_not_found: bool = False,
 ) -> str:
     """
     Run the given command with the provided parameters.
@@ -1154,6 +1156,7 @@ def run_cmd(
     :param dict params: keyword parameters for command execution
     :param str exc_msg: an optional exception message when the command fails
     :param bool strict: when true function will throw exception when problem occurs
+    :param bool expected_oras_not_found: log recognized ORAS resolve/pull misses at DEBUG
     :return: the command output
     :rtype: str
     :raises IIBError: if the command fails
@@ -1172,7 +1175,13 @@ def run_cmd(
     if strict and response.returncode != 0:
         if set(['buildah', 'manifest', 'rm']) <= set(cmd) and 'image not known' in response.stderr:
             raise IIBError('Manifest list not found locally.')
-        log.error(
+        oras_pull = cmd[:2] == ['oras', 'pull']
+        oras_resolve = cmd[:2] == ['oras', 'resolve']
+        oras_not_found = (oras_pull or (expected_oras_not_found and oras_resolve)) and bool(
+            _regex_reverse_search(_ORAS_NOT_FOUND_REGEX, response)
+        )
+        log_failure = log.debug if expected_oras_not_found and oras_not_found else log.error
+        log_failure(
             'The command "%s" failed with: %s',
             ' '.join(_sanitize_cmd_log(cmd)),
             sanitize_log_text(response.stderr),
@@ -1201,17 +1210,19 @@ def run_cmd(
                 if match:
                     error_detail = sanitize_log_text(": ".join(match.groups()).strip())
                     raise ExternalServiceError(f'{exc_msg}: {error_detail}')
-        elif cmd[:2] == ['oras', 'pull']:
+        elif oras_pull and oras_not_found:
             # 'oras pull' exits non-zero for a missing artifact and for a registry that is
             # unreachable, unauthenticated or erroring. Only the first means "this image was
             # never onboarded", so match the registry's not-found codes specifically and let
             # everything else fall through to the generic IIBError below. Deliberately does
             # not match a bare 401/403: an authenticated registry answers 404 for an absent
             # tag, and treating a credential failure as "not found" is what we are fixing.
-            if _regex_reverse_search(_ORAS_NOT_FOUND_REGEX, response):
-                raise ArtifactNotFoundError(exc_msg)
+            raise ArtifactNotFoundError(exc_msg)
 
-        raise IIBError(exc_msg)
+        error = IIBError(exc_msg)
+        if oras_resolve and oras_not_found:
+            error.oras_resolve_not_found = True
+        raise error
 
     return response.stdout
 
