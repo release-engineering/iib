@@ -73,13 +73,14 @@ def _oras_auth_args() -> list[str]:
     return ['--registry-config', auth_path] if auth_path and os.path.exists(auth_path) else []
 
 
-def _resolve_oras_manifest(artifact_ref: str) -> str:
+def _resolve_oras_manifest(artifact_ref: str, *, expected_oras_not_found: bool = False) -> str:
     """Pin an artifact tag to one OCI manifest digest before inspecting its content."""
     try:
         with set_registry_auths(None, use_empty_config=True):
             digest = run_cmd(
                 ['oras', 'resolve', *_oras_auth_args(), artifact_ref],
                 exc_msg=f'Failed to resolve OCI artifact {artifact_ref}',
+                expected_oras_not_found=expected_oras_not_found,
             ).strip()
     except IIBError as exc:
         raise _ArtifactResolutionError(f'Failed to resolve OCI artifact {artifact_ref}') from exc
@@ -282,7 +283,7 @@ def publish_verified_legacy_binding(
 
 
 def read_published_index_db_artifact(
-    image_resolved: str, base_dir: str
+    image_resolved: str, base_dir: str, *, expected_oras_not_found: bool = False
 ) -> PublishedIndexDbArtifact:
     """Read a verified Git/database binding from the image's digest-keyed Quay artifact.
 
@@ -294,12 +295,15 @@ def read_published_index_db_artifact(
 
     :param str image_resolved: Digest-pinned public index image
     :param str base_dir: Existing directory for temporary ORAS pulls
+    :param bool expected_oras_not_found: Log a missing artifact tag at DEBUG during resolve
     :return: Database path and its artifact-verified Git binding; the caller
         must verify the referenced Git commit before applying operations
     :raises IIBError: If the artifact, sidecar, or payload is missing or conflicts
     """
     artifact_ref = get_indexdb_artifact_pullspec(image_resolved)
-    manifest_ref = _resolve_oras_manifest(artifact_ref)
+    manifest_ref = _resolve_oras_manifest(
+        artifact_ref, expected_oras_not_found=expected_oras_not_found
+    )
     annotations = _manifest_annotations(manifest_ref)
     required_binding_annotations = {
         GIT_COMMIT_ANNOTATION,
@@ -385,15 +389,26 @@ def find_existing_index_db_artifact(
     retry could overwrite an existing artifact with different catalog contents.
     """
     try:
-        return read_published_index_db_artifact(image_resolved, base_dir)
+        return read_published_index_db_artifact(
+            image_resolved, base_dir, expected_oras_not_found=True
+        )
     except _ArtifactResolutionError as resolution_error:
-        # ORAS resolve errors do not preserve the missing-artifact distinction.
-        # Probe with the existing pull helper; only its explicit 404 signal means
-        # that a new digest tag may be created.
+        # Require a missing-artifact signal from the pull before creating a tag.
+        artifact_ref = get_indexdb_artifact_pullspec(image_resolved)
         try:
-            get_oras_artifact(get_indexdb_artifact_pullspec(image_resolved), base_dir)
+            get_oras_artifact(artifact_ref, base_dir, expected_oras_not_found=True)
         except ArtifactNotFoundError:
+            cause = resolution_error.__cause__
+            if isinstance(cause, IIBError) and cause.oras_resolve_not_found:
+                log.info(
+                    'OCI artifact tag %s not found. Proceeding to create it.',
+                    sanitize_log_text(artifact_ref),
+                )
             return None
+        log.error(
+            'Pulled OCI artifact %s by tag after resolve failed. Stopping publication.',
+            sanitize_log_text(artifact_ref),
+        )
         raise resolution_error
 
 
@@ -547,6 +562,8 @@ def get_oras_artifact(
     base_dir: str,
     registry_auths: Optional[Dict[str, Any]] = None,
     temp_dir_prefix: str = "iib-oras-",
+    *,
+    expected_oras_not_found: bool = False,
 ) -> str:
     """
     Pull an OCI artifact from a registry to a temporary directory.
@@ -559,12 +576,14 @@ def get_oras_artifact(
         The function always returns an absolute path regardless of the base_dir type.
     :param dict registry_auths: Optional dockerconfig.json auth information for private registries
     :param str temp_dir_prefix: Prefix for the temporary directory name
+    :param bool expected_oras_not_found: Log pull progress and a missing artifact tag at DEBUG
     :return: Path to the temporary directory containing the artifact (always absolute)
     :rtype: str
     :raises ArtifactNotFoundError: If the registry reports that the artifact does not exist
     :raises IIBError: If the pull operation fails for any other reason
     """
-    log.info('Pulling OCI artifact %s to temporary directory', sanitize_log_text(artifact_ref))
+    log_progress = log.debug if expected_oras_not_found else log.info
+    log_progress('Pulling OCI artifact %s to temporary directory', sanitize_log_text(artifact_ref))
 
     # Create a subdirectory within the provided base_dir
     temp_dir = tempfile.mkdtemp(prefix=temp_dir_prefix, dir=base_dir)
@@ -585,8 +604,9 @@ def get_oras_artifact(
             run_cmd(
                 ['oras', 'pull', *cmd_args, artifact_ref, '-o', temp_dir],
                 exc_msg=f'Failed to pull OCI artifact {artifact_ref}',
+                expected_oras_not_found=expected_oras_not_found,
             )
-            log.info(
+            log_progress(
                 'Successfully pulled OCI artifact %s to %s',
                 sanitize_log_text(artifact_ref),
                 temp_dir,

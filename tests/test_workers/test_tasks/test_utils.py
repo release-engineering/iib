@@ -836,7 +836,7 @@ def test_run_cmd_failed_buildah_registry_unavailable(mock_sub_run: mock.MagicMoc
     ),
 )
 @mock.patch('iib.workers.tasks.utils.subprocess.run')
-def test_run_cmd_failed_oras_pull_artifact_missing(mock_sub_run, subprocess_stderr):
+def test_run_cmd_failed_oras_pull_artifact_missing(mock_sub_run, subprocess_stderr, caplog):
     mock_rv = mock.Mock()
     mock_rv.returncode = 1
     mock_rv.stderr = subprocess_stderr
@@ -849,6 +849,10 @@ def test_run_cmd_failed_oras_pull_artifact_missing(mock_sub_run, subprocess_stde
         )
 
     mock_sub_run.assert_called_once()
+    assert any(
+        record.levelno == logging.ERROR and subprocess_stderr in record.message
+        for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize(
@@ -862,8 +866,9 @@ def test_run_cmd_failed_oras_pull_artifact_missing(mock_sub_run, subprocess_stde
     ),
 )
 @mock.patch('iib.workers.tasks.utils.subprocess.run')
-def test_run_cmd_failed_oras_pull_registry_error_is_not_artifact_missing(
-    mock_sub_run, subprocess_stderr
+@pytest.mark.parametrize('operation', ('resolve', 'pull'))
+def test_run_cmd_failed_oras_registry_error_is_not_artifact_missing(
+    mock_sub_run, subprocess_stderr, operation, caplog
 ):
     """A registry that cannot answer must not be reported as a missing artifact."""
     mock_rv = mock.Mock()
@@ -871,13 +876,18 @@ def test_run_cmd_failed_oras_pull_registry_error_is_not_artifact_missing(
     mock_rv.stderr = subprocess_stderr
     mock_sub_run.return_value = mock_rv
 
-    with pytest.raises(IIBError, match='Failed to pull OCI artifact') as exc_info:
+    with pytest.raises(IIBError, match=f'Failed to {operation} OCI artifact') as exc_info:
         utils.run_cmd(
-            ['oras', 'pull', 'quay.io/iib/index-db:idb-abc123', '-o', '/tmp/somewhere'],
-            exc_msg='Failed to pull OCI artifact quay.io/iib/index-db:idb-abc123',
+            ['oras', operation, 'quay.io/iib/index-db:idb-abc123'],
+            exc_msg=f'Failed to {operation} OCI artifact quay.io/iib/index-db:idb-abc123',
+            expected_oras_not_found=True,
         )
 
     assert not isinstance(exc_info.value, ArtifactNotFoundError)
+    assert any(
+        record.levelno == logging.ERROR and subprocess_stderr in record.message
+        for record in caplog.records
+    )
     mock_sub_run.assert_called_once()
 
 
