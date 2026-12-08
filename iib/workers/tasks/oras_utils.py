@@ -12,6 +12,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from tenacity import (
+    before_sleep_log,
+    retry,
+    retry_if_exception_type,
+    retry_if_not_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
+
 from iib.common.tracing import instrument_tracing
 from iib.exceptions import ArtifactNotFoundError, IIBError
 from iib.workers.constants import INDEX_DB_IMAGESTREAM_NAME
@@ -566,9 +575,6 @@ def get_oras_artifact(
     """
     log.info('Pulling OCI artifact %s to temporary directory', sanitize_log_text(artifact_ref))
 
-    # Create a subdirectory within the provided base_dir
-    temp_dir = tempfile.mkdtemp(prefix=temp_dir_prefix, dir=base_dir)
-
     # Use exclusive registry authentication file or the provided/default Docker config.json
     with set_registry_auths(registry_auths, use_empty_config=True):
         conf = get_worker_config()
@@ -581,27 +587,46 @@ def get_oras_artifact(
             log.warning(
                 'No ORAS registry configuration file found, using default Docker config.json'
             )
-        try:
-            run_cmd(
-                ['oras', 'pull', *cmd_args, artifact_ref, '-o', temp_dir],
-                exc_msg=f'Failed to pull OCI artifact {artifact_ref}',
-            )
-            log.info(
-                'Successfully pulled OCI artifact %s to %s',
-                sanitize_log_text(artifact_ref),
-                temp_dir,
-            )
+
+        @retry(
+            before_sleep=before_sleep_log(log, logging.WARNING),
+            reraise=True,
+            retry=(
+                retry_if_exception_type(IIBError)
+                & retry_if_not_exception_type(ArtifactNotFoundError)
+            ),
+            stop=stop_after_attempt(conf['iib_oras_pull_attempts']),
+            wait=wait_exponential(multiplier=conf['iib_retry_multiplier']),
+        )
+        def pull_once() -> str:
+            temp_dir = tempfile.mkdtemp(prefix=temp_dir_prefix, dir=base_dir)
+            try:
+                run_cmd(
+                    ['oras', 'pull', *cmd_args, artifact_ref, '-o', temp_dir],
+                    exc_msg=f'Failed to pull OCI artifact {artifact_ref}',
+                )
+            except Exception:
+                if os.path.exists(temp_dir):
+                    shutil.rmtree(temp_dir)
+                raise
             return temp_dir
+
+        try:
+            temp_dir = pull_once()
         except Exception as e:
-            # Clean up temp directory on failure
-            if os.path.exists(temp_dir):
-                shutil.rmtree(temp_dir)
             # Preserve the "the artifact is absent" signal through the wrap, so callers can
             # tell a never-onboarded image from a registry that failed to answer.
             exc_msg = sanitize_log_text(f'Failed to pull OCI artifact {artifact_ref}: {e}')
             if isinstance(e, ArtifactNotFoundError):
                 raise ArtifactNotFoundError(exc_msg) from e
             raise IIBError(exc_msg) from e
+
+        log.info(
+            'Successfully pulled OCI artifact %s to %s',
+            sanitize_log_text(artifact_ref),
+            temp_dir,
+        )
+        return temp_dir
 
 
 @instrument_tracing(span_name="workers.tasks.oras_utils.push_oras_artifact")

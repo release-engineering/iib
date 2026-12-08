@@ -826,13 +826,12 @@ def test_run_cmd_failed_buildah_registry_unavailable(mock_sub_run: mock.MagicMoc
     (
         'Error: quay.io/iib/index-db:idb-abc123: not found',
         'Error: failed to resolve quay.io/iib/index-db:idb-abc123: not found',
+        'Error response from registry: quay.io/iib/index-db:idb-abc123: not found',
         (
             'Error: unexpected status code 404: MANIFEST_UNKNOWN: manifest unknown; '
             'map[Tag:idb-abc123]'
         ),
         'Error: NAME_UNKNOWN: repository name not known to registry',
-        'Error: BLOB_UNKNOWN: blob unknown to registry',
-        'Error: recv failure: unexpected status: 404 Not Found',
     ),
 )
 @mock.patch('iib.workers.tasks.utils.subprocess.run')
@@ -857,6 +856,10 @@ def test_run_cmd_failed_oras_pull_artifact_missing(mock_sub_run, subprocess_stde
         'Error: unexpected status code 401: UNAUTHORIZED: authentication required',
         'Error: unexpected status code 403: DENIED: access forbidden',
         'Error: unexpected status code 503: Service Unavailable',
+        'Error: BLOB_UNKNOWN: blob unknown to registry',
+        'Error: unexpected status code 404: BLOB_UNKNOWN: blob unknown to registry',
+        f'Error response from registry: sha256:{"a" * 64}: not found',
+        'Error: recv failure: unexpected status: 404 Not Found',
         'Error: dial tcp: lookup quay.io: no such host',
         'Error: context deadline exceeded (Client.Timeout exceeded while awaiting headers)',
     ),

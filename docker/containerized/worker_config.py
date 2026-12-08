@@ -9,7 +9,7 @@ import json
 import os
 from typing import Optional
 
-from iib.workers.config import DevelopmentConfig
+from iib.workers.config import Config, DevelopmentConfig
 
 
 class ContainerizedConfig(DevelopmentConfig):
@@ -90,6 +90,9 @@ class ContainerizedConfig(DevelopmentConfig):
     iib_aws_s3_bucket_name: Optional[str] = os.getenv('IIB_AWS_S3_BUCKET_NAME')
     iib_greenwave_url: Optional[str] = os.getenv('IIB_GREENWAVE_URL')
     iib_skopeo_timeout: str = os.getenv('IIB_SKOPEO_TIMEOUT', '300s')
+    iib_oras_pull_attempts: int = int(
+        os.getenv('IIB_ORAS_PULL_ATTEMPTS', str(Config.iib_oras_pull_attempts))
+    )
     iib_total_attempts: int = int(os.getenv('IIB_TOTAL_ATTEMPTS', '5'))
     iib_retry_delay: int = int(os.getenv('IIB_RETRY_DELAY', '10'))
     iib_retry_jitter: int = int(os.getenv('IIB_RETRY_JITTER', '10'))

@@ -5,6 +5,8 @@ import logging
 import hashlib
 import json
 import re
+import subprocess
+from pathlib import Path
 
 import pytest
 from unittest import mock
@@ -411,7 +413,11 @@ def registry_auths():
 
 
 def _oras_worker_config_minimal(**extra):
-    cfg = {'iib_index_db_oras_auth_path': ''}
+    cfg = {
+        'iib_index_db_oras_auth_path': '',
+        'iib_oras_pull_attempts': 3,
+        'iib_retry_multiplier': 0,
+    }
     cfg.update(extra)
     return cfg
 
@@ -467,19 +473,59 @@ def test_get_oras_artifact_with_auth(
 @mock.patch('tempfile.mkdtemp')
 @mock.patch('iib.workers.tasks.oras_utils.run_cmd')
 @mock.patch('shutil.rmtree')
-def test_get_oras_artifact_failure(mock_rmtree, mock_run_cmd, mock_mkdtemp, mock_exists, mock_gwc):
-    """Test artifact pull failure."""
-    mock_gwc.return_value = _oras_worker_config_minimal()
+@pytest.mark.parametrize('attempts', [1, 3])
+def test_get_oras_artifact_failure(
+    mock_rmtree, mock_run_cmd, mock_mkdtemp, mock_exists, mock_gwc, attempts
+):
+    """Stop at the configured limit and remove failed output directories."""
+    mock_gwc.return_value = _oras_worker_config_minimal(iib_oras_pull_attempts=attempts)
     artifact_ref = 'quay.io/test/repo:latest'
     base_dir = '/tmp/base'
     mock_run_cmd.side_effect = IIBError('Pull failed')
-    mock_mkdtemp.return_value = '/tmp/test-dir'
+    temp_dirs = [f'/tmp/test-dir-{i}' for i in range(attempts)]
+    mock_mkdtemp.side_effect = temp_dirs
     mock_exists.return_value = True
 
     with pytest.raises(IIBError, match='Pull failed') as exc_info:
         get_oras_artifact(artifact_ref, base_dir)
-    mock_rmtree.assert_called_once_with('/tmp/test-dir')
+    assert mock_run_cmd.call_count == attempts
+    assert mock_rmtree.call_args_list == [mock.call(temp_dir) for temp_dir in temp_dirs]
     assert not isinstance(exc_info.value, ArtifactNotFoundError)
+
+
+@mock.patch('iib.workers.tasks.oras_utils.get_worker_config')
+@mock.patch('iib.workers.tasks.oras_utils.set_registry_auths')
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+@pytest.mark.parametrize(
+    'stderr',
+    [
+        'copy failed: unexpected EOF',
+        f'Error response from registry: sha256:{"a" * 64}: not found',
+    ],
+)
+def test_get_oras_artifact_retries_in_a_clean_directory(
+    mock_run, mock_auth, mock_gwc, tmp_path, stderr
+):
+    """Retry an interrupted pull or missing blob without keeping the partial index.db."""
+    mock_gwc.return_value = _oras_worker_config_minimal()
+    artifact_ref = 'quay.io/test/repo:latest'
+
+    def pull(cmd, **kwargs):
+        output_dir = Path(cmd[-1])
+        if mock_run.call_count == 1:
+            (output_dir / 'index.db').write_bytes(b'partial')
+            return subprocess.CompletedProcess(cmd, 1, stdout='', stderr=stderr)
+        assert not Path(mock_run.call_args_list[0].args[0][-1]).exists()
+        assert list(output_dir.iterdir()) == []
+        (output_dir / 'index.db').write_bytes(b'complete')
+        return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+    mock_run.side_effect = pull
+    output_dir = Path(get_oras_artifact(artifact_ref, str(tmp_path)))
+
+    assert mock_run.call_count == 2
+    assert (output_dir / 'index.db').read_bytes() == b'complete'
+    mock_auth.assert_called_once_with(None, use_empty_config=True)
 
 
 @mock.patch('iib.workers.tasks.oras_utils.get_worker_config')
@@ -500,6 +546,7 @@ def test_get_oras_artifact_missing_preserves_not_found_type(
     with pytest.raises(ArtifactNotFoundError, match='Failed to pull OCI artifact') as exc_info:
         get_oras_artifact(artifact_ref, '/tmp/base')
 
+    assert mock_run_cmd.call_count == 1
     mock_rmtree.assert_called_once_with('/tmp/test-dir')
     assert isinstance(exc_info.value.__cause__, ArtifactNotFoundError)
 

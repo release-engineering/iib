@@ -108,6 +108,7 @@ class Config(object):
     iib_dogpile_expiration_time: int = 600
     iib_dogpile_arguments: Dict[str, List[str]] = {'url': ['127.0.0.1']}
     iib_skopeo_timeout: str = '300s'
+    iib_oras_pull_attempts: int = 3
     iib_total_attempts: int = 5
     iib_retry_delay: int = 10
     iib_retry_jitter: int = 10
@@ -403,6 +404,10 @@ def validate_celery_config(conf: app.utils.Settings, **kwargs) -> None:
 
     if not conf.get('iib_index_db_artifact_registry'):
         raise ConfigError('iib_index_db_artifact_registry must be set')
+
+    oras_pull_attempts = conf.get('iib_oras_pull_attempts')
+    if type(oras_pull_attempts) is not int or oras_pull_attempts < 1:
+        raise ConfigError('iib_oras_pull_attempts must be a positive integer')
 
     if not isinstance(conf['iib_required_labels'], dict):
         raise ConfigError('iib_required_labels must be a dictionary')
