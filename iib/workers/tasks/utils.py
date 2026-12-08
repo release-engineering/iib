@@ -1081,11 +1081,16 @@ def podman_pull(*args) -> None:
     )
 
 
-# The registry error codes that mean "the artifact is not there", as opposed to "the registry
-# could not answer". Matched case-insensitively against 'oras pull' stderr; the leading '.*' is
-# required because _regex_reverse_search anchors with re.match.
-_ORAS_NOT_FOUND_REGEX = (
-    r'(?i).*(?:MANIFEST_UNKNOWN|NAME_UNKNOWN|BLOB_UNKNOWN|: not found\b|status(?: code)?:? 404\b)'
+# ORAS can report both a missing manifest and a missing blob as "<reference>: not found".
+# Only the requested pullspec identifies a missing artifact in that form.
+_ORAS_REFERENCE_NOT_FOUND_REGEX = (
+    r'(?i)^(?:Error(?: response from registry)?:\s*)?(?:failed to resolve\s+)?'
+    r'(\S+): not found\s*$'
+)
+_ORAS_MANIFEST_NOT_FOUND_REGEX = (
+    r'(?i)^(?:Error(?: response from registry)?:\s*)?'
+    r'(?:unexpected status(?: code)?:? 404(?: Not Found)?:\s*)?'
+    r'(?:MANIFEST_UNKNOWN|NAME_UNKNOWN)\b'
 )
 
 
@@ -1202,13 +1207,10 @@ def run_cmd(
                     error_detail = sanitize_log_text(": ".join(match.groups()).strip())
                     raise ExternalServiceError(f'{exc_msg}: {error_detail}')
         elif cmd[:2] == ['oras', 'pull']:
-            # 'oras pull' exits non-zero for a missing artifact and for a registry that is
-            # unreachable, unauthenticated or erroring. Only the first means "this image was
-            # never onboarded", so match the registry's not-found codes specifically and let
-            # everything else fall through to the generic IIBError below. Deliberately does
-            # not match a bare 401/403: an authenticated registry answers 404 for an absent
-            # tag, and treating a credential failure as "not found" is what we are fixing.
-            if _regex_reverse_search(_ORAS_NOT_FOUND_REGEX, response):
+            if _regex_reverse_search(_ORAS_MANIFEST_NOT_FOUND_REGEX, response):
+                raise ArtifactNotFoundError(exc_msg)
+            match = _regex_reverse_search(_ORAS_REFERENCE_NOT_FOUND_REGEX, response)
+            if match and match.group(1) in cmd[2:]:
                 raise ArtifactNotFoundError(exc_msg)
 
         raise IIBError(exc_msg)

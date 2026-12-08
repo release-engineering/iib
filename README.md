@@ -394,6 +394,9 @@ The custom configuration options for the Celery workers are listed below:
   ORAS uses `set_registry_auths` with an isolated Docker config (not the worker’s default `config.json`).
 * `iib_index_db_oras_auth_path` - path to a JSON Docker config file for ORAS. When set, ORAS uses
   `oras --registry-config` with this file and does not apply the inline secret above.
+* `iib_oras_pull_attempts` - total attempts for a failed `oras pull`, including the initial
+  attempt. Defaults to `3`. Set it to `1` to disable retries. A confirmed missing artifact
+  ends the pull immediately. Retries use exponential backoff with `iib_retry_multiplier`.
 * `iib_index_db_artifact_tag_template` - digest-based template used for index.db artifact and
   ImageStream cache tags. It must contain exactly one `{digest}` placeholder and no other format
   variables. It defaults to `idb-{digest}`.
@@ -536,8 +539,8 @@ The custom configuration options for the Celery workers are listed below:
   container registry before erroring out. This defaults to `5`. It's also used as the max number of attempts to buildah when receiving HTTP 50X errors.
 * `iib_retry_delay` - the delay in seconds between retry attempts. It's just used for buildah when receiving HTTP 50X errors. This defaults to `5`.
 * `iib_retry_jitter` - the extra seconds to be added on delay between retry attempts. It's just used for buildah when receiving HTTP 50X errors. This defaults to `5`.
-* `iib_retry_multiplier` - the constant in the `2^x * multiplier` formula, where x stands for attempt number. Formula is used to calculate the
-  seconds to be added on delay between retry attempts. It's just used for buildah when receiving HTTP 50X errors. This defaults to `5`.
+* `iib_retry_multiplier` - the multiplier in seconds for exponential retry backoff
+  in registry operations such as `oras pull`. This defaults to `5`.
 * `iib_supported_archs` - the architectures supported by IIB. IIB can build index images for these
   architectures. The dictionary has mapping of arch aliases with formal names like
   `{"arm64": "aarch64"}`

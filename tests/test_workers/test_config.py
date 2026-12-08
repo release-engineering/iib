@@ -2,8 +2,10 @@
 from unittest.mock import patch
 from unittest import mock
 from io import BytesIO
+from pathlib import Path
 import os
 import re
+import runpy
 
 import celery
 import pytest
@@ -129,6 +131,7 @@ def test_validate_celery_config(mock_isdir, mock_isaccess):
             'iib_ocp_opm_mapping': {},
             'iib_default_opm': 'opm',
             'iib_index_db_artifact_registry': 'registry.example.com',
+            'iib_oras_pull_attempts': 3,
         }
     )
 
@@ -141,10 +144,39 @@ def test_validate_celery_config_failure(missing_key):
         'iib_ocp_opm_mapping': {},
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     conf.pop(missing_key)
     with pytest.raises(ConfigError, match=f'{missing_key} must be set'):
         validate_celery_config(conf)
+
+
+@pytest.mark.parametrize('attempts', ('3', 3.0, 0, -1, True, None))
+def test_validate_celery_config_invalid_oras_pull_attempts(attempts):
+    conf = {
+        'iib_api_url': 'http://localhost:8080/api/v1/',
+        'iib_registry': 'registry',
+        'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': attempts,
+    }
+    with pytest.raises(ConfigError, match='iib_oras_pull_attempts must be a positive integer'):
+        validate_celery_config(conf)
+
+
+@pytest.mark.parametrize('env_value, attempts', [(None, 3), ('1', 1)])
+def test_containerized_worker_oras_pull_attempts(monkeypatch, env_value, attempts):
+    monkeypatch.setenv('IIB_KONFLUX_CLUSTER_URL', 'https://example.com')
+    monkeypatch.setenv('IIB_KONFLUX_CLUSTER_TOKEN', 'test-token')
+    monkeypatch.setenv('IIB_KONFLUX_CLUSTER_CA_CERT', '/etc/iib/konflux-ca.crt')
+    monkeypatch.setenv('IIB_KONFLUX_NAMESPACE', 'test-namespace')
+    monkeypatch.setenv('IIB_ENVIRONMENT_NAME', 'test')
+    if env_value is None:
+        monkeypatch.delenv('IIB_ORAS_PULL_ATTEMPTS', raising=False)
+    else:
+        monkeypatch.setenv('IIB_ORAS_PULL_ATTEMPTS', env_value)
+
+    worker_config_path = Path(__file__).parents[2] / 'docker/containerized/worker_config.py'
+    assert runpy.run_path(str(worker_config_path))['iib_oras_pull_attempts'] == attempts
 
 
 def test_validate_celery_config_iib_required_labels_not_dict():
@@ -155,6 +187,7 @@ def test_validate_celery_config_iib_required_labels_not_dict():
         'iib_default_opm': 'opm',
         'iib_ocp_opm_mapping': {},
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     with pytest.raises(ConfigError, match='iib_required_labels must be a dictionary'):
         validate_celery_config(conf)
@@ -169,6 +202,7 @@ def test_validate_celery_config_iib_replace_registry_not_dict():
         'iib_ocp_opm_mapping': {},
         'iib_required_labels': {},
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     with pytest.raises(
         ConfigError, match='iib_related_image_registry_replacement must be a dictionary'
@@ -300,6 +334,7 @@ def test_validate_celery_config_invalid_organization_customizations(config, erro
         'iib_ocp_opm_mapping': {},
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     with pytest.raises(ConfigError, match=error):
         validate_celery_config(conf)
@@ -341,6 +376,7 @@ def test_validate_celery_config_request_logs_dir_misconfigured(tmpdir, file_type
         'iib_ocp_opm_mapping': {},
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     error = error.format(logs_dir=iib_request_logs_dir)
     with pytest.raises(ConfigError, match=error):
@@ -376,6 +412,7 @@ def test_validate_celery_config_invalid_s3_config(config, error):
         'iib_ocp_opm_mapping': {},
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     worker_config = {**conf, **config}
     with pytest.raises(ConfigError, match=error):
@@ -396,6 +433,7 @@ def test_validate_celery_config_invalid_s3_env_vars():
         'iib_ocp_opm_mapping': {},
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     error = (
         '"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY" and "AWS_DEFAULT_REGION" '
@@ -418,6 +456,7 @@ def test_validate_celery_config_invalid_otel_config(tmpdir):
         'iib_ocp_opm_mapping': {},
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     error = (
         '"OTEL_EXPORTER_OTLP_ENDPOINT" and "OTEL_SERVICE_NAME" environment '
@@ -438,6 +477,7 @@ def test_validate_celery_config_invalid_recursive_related_bundles_config():
         'iib_ocp_opm_mapping': {},
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     error = (
         '"iib_request_recursive_related_bundles_dir" must be set when'
@@ -456,6 +496,7 @@ def test_validate_celery_config_invalid_iib_no_ocp_label_allow_list():
         'iib_ocp_opm_mapping': {},
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
 
     error = 'Empty string is not allowed in iib_no_ocp_label_allow_list'
@@ -471,6 +512,7 @@ def test_validate_celery_config_iib_opm_ocp_mapping_incorrect_type():
         'iib_ocp_opm_mapping': 'incorrect_value',
         'iib_default_opm': 'opm',
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     with pytest.raises(ConfigError, match='iib_ocp_opm_mapping must be a dictionary'):
         validate_celery_config(worker_config)
@@ -488,6 +530,7 @@ def test_validate_celery_config_iib_opm_ocp_mapping_opm_not_exist(mock_pe, tmpdi
             'v4.14': 'opm-not-exist',
         },
         'iib_index_db_artifact_registry': 'registry.example.com',
+        'iib_oras_pull_attempts': 3,
     }
     with pytest.raises(ConfigError, match='opm-not-exist is not installed'):
         validate_celery_config(worker_config)
