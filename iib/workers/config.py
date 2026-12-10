@@ -108,6 +108,9 @@ class Config(object):
     iib_dogpile_expiration_time: int = 600
     iib_dogpile_arguments: Dict[str, List[str]] = {'url': ['127.0.0.1']}
     iib_skopeo_timeout: str = '300s'
+    iib_skopeo_copy_timeout: str = '300s'
+    iib_skopeo_retry_times: int = 4
+    iib_skopeo_retry_delay: str = '0s'
     iib_oras_pull_attempts: int = 3
     iib_total_attempts: int = 5
     iib_retry_delay: int = 10

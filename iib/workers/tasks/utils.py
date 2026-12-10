@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 
 from pathlib import Path
 from tenacity import (
@@ -1015,6 +1016,106 @@ def set_registry_auths(
         reset_docker_config()
 
 
+class _RetryableSkopeoCopyError(IIBError):
+    """A transient copy failure with the native retries already used by Skopeo."""
+
+    def __init__(self, message: str, native_retries: int) -> None:
+        """Keep the failure and its retry count together for the IIB fallback."""
+        super().__init__(message)
+        self.native_retries = native_retries
+
+
+def _skopeo_duration_seconds(duration: str) -> Optional[float]:
+    """Convert a nonnegative Go duration to seconds for retry accounting."""
+    units = {'h': 3600, 'm': 60, 's': 1, 'ms': 1e-3, 'us': 1e-6, 'µs': 1e-6, 'μs': 1e-6, 'ns': 1e-9}
+    # Skopeo accepts compound durations such as 2m30.5s. Normalize to seconds
+    # because time.monotonic() and the fallback delay both use seconds.
+    negative = duration.startswith('-')
+    if negative or duration.startswith('+'):
+        duration = duration[1:]
+    if duration == '0':
+        return 0
+    parts = re.findall(r'(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)', duration)
+    # Reject partial matches so an invalid or negative timeout cannot give
+    # the fallback a new positive budget.
+    if not parts or ''.join(number + unit for number, unit in parts) != duration:
+        return None
+    seconds = sum(float(number) * units[unit] for number, unit in parts)
+    return None if negative and seconds else seconds
+
+
+def run_skopeo_copy(args: List[str], *, exc_msg: str) -> None:
+    """Run a copy with shared time and attempt limits across native and IIB retries.
+
+    The first attempt can use the full configured copy timeout if it keeps
+    running. Native retries share the original Skopeo deadline, and an IIB
+    fallback gets only the time left after the first invocation and backoff.
+    With a 2h timeout, 70 minutes of work and a 5-second delay leave at most
+    49 minutes and 55 seconds for the next attempt.
+
+    :param list args: Copy flags and the source and destination pull specifications.
+    :param str exc_msg: Message to report if the copy fails.
+    :raises IIBError: If the copy fails and the fallback is unavailable or also fails.
+    """
+    conf = get_worker_config()
+    timeout = conf['iib_skopeo_copy_timeout']
+    retries_left = conf['iib_skopeo_retry_times']
+    command_timeout = timeout
+    # Start the clock before spawning Skopeo so the first invocation and all
+    # its native retries count. Wall-clock adjustments cannot move this deadline.
+    timeout_seconds = _skopeo_duration_seconds(timeout)
+    # Reading the trust policy can block before Skopeo starts its own timeout.
+    process_timeout = timeout_seconds or None
+    deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
+    while True:
+        cmd = [
+            'skopeo',
+            '--command-timeout',
+            command_timeout,
+            'copy',
+            '--retry-times',
+            str(retries_left),
+            '--retry-delay',
+            conf['iib_skopeo_retry_delay'],
+            *args,
+        ]
+        try:
+            run_cmd(cmd, params={'timeout': process_timeout}, exc_msg=exc_msg)
+            return
+        except subprocess.TimeoutExpired:
+            message = f'{sanitize_log_text(exc_msg)}: copy timeout of {timeout} exceeded'
+            raise IIBError(message) from None
+        except _RetryableSkopeoCopyError as error:
+            # Charge native retries and the next invocation's first attempt
+            # to the same counter. Skopeo receives only the remaining retries.
+            retries_left -= error.native_retries
+            if retries_left <= 0 or timeout_seconds is None:
+                raise
+            retries_left -= 1
+
+            delay = conf['iib_retry_multiplier']
+            # If backoff would use up the time left, propagate the copy error.
+            if deadline is not None and deadline - time.monotonic() <= delay:
+                raise
+
+            log.warning(
+                'Retrying skopeo copy in %ss (%d more retries available after that)',
+                delay,
+                retries_left,
+            )
+            time.sleep(delay)
+            if deadline is None:
+                # Keep Skopeo's unlimited timeout for every remaining attempt.
+                continue
+            # Sleep can overrun. Round down remaining time and never pass 0ms,
+            # because a zero Skopeo command timeout means no time limit.
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                raise
+            command_timeout = f'{remaining_ms}ms'
+            process_timeout = remaining_ms / 1000
+
+
 @retry(
     before_sleep=before_sleep_log(log, logging.WARNING),
     reraise=True,
@@ -1206,6 +1307,27 @@ def run_cmd(
                 if match:
                     error_detail = sanitize_log_text(": ".join(match.groups()).strip())
                     raise ExternalServiceError(f'{exc_msg}: {error_detail}')
+        elif cmd[0] == 'skopeo' and cmd[3:4] == ['copy']:
+            # Use only the final error to decide whether to retry. Earlier
+            # stderr lines can include transient errors that Skopeo handled.
+            last_line = response.stderr.rstrip().rsplit('\n', 1)[-1]
+            detail = None
+            if re.search(r'checking whether a blob .*: StatusCode: 408,', last_line):
+                detail = 'HTTP 408 during destination blob check'
+            else:
+                match = re.search(
+                    r'(?:^|: )((?:unexpected )?EOF|context deadline exceeded'
+                    r'|use of closed network connection|connection reset by peer'
+                    r'|broken pipe)(?: \([^\n]*\))?"?$',
+                    last_line,
+                )
+                if match:
+                    detail = match[1]
+            if detail:
+                # Skopeo emits one warning for each native retry. Those retries
+                # must count even when its final error needs an IIB fallback.
+                native_retries = response.stderr.count('Failed, retrying in ')
+                raise _RetryableSkopeoCopyError(f'{exc_msg}: {detail}', native_retries)
         elif cmd[:2] == ['oras', 'pull']:
             if _regex_reverse_search(_ORAS_MANIFEST_NOT_FOUND_REGEX, response):
                 raise ArtifactNotFoundError(exc_msg)

@@ -22,6 +22,40 @@ from iib.workers.config import (
 )
 
 
+@pytest.mark.parametrize(
+    'settings, expected',
+    [
+        ({}, ('300s', '300s', 4, '0s')),
+        ({'IIB_SKOPEO_TIMEOUT': '600s'}, ('600s', '600s', 4, '0s')),
+        (
+            {
+                'IIB_SKOPEO_TIMEOUT': '600s',
+                'IIB_SKOPEO_COPY_TIMEOUT': '0s',
+                'IIB_SKOPEO_RETRY_TIMES': '0',
+                'IIB_SKOPEO_RETRY_DELAY': '3s',
+            },
+            ('600s', '0s', 0, '3s'),
+        ),
+    ],
+)
+def test_containerized_skopeo_settings(settings, expected):
+    required = {
+        'IIB_KONFLUX_CLUSTER_URL': 'https://cluster.example',
+        'IIB_KONFLUX_CLUSTER_TOKEN': 'test',
+        'IIB_KONFLUX_NAMESPACE': 'test',
+        'IIB_ENVIRONMENT_NAME': 'test',
+    }
+    path = Path(__file__).resolve().parents[2] / 'docker/containerized/worker_config.py'
+    with patch.dict(os.environ, {**required, **settings}, clear=True):
+        config = runpy.run_path(str(path))
+    assert (
+        config['iib_skopeo_timeout'],
+        config['iib_skopeo_copy_timeout'],
+        config['iib_skopeo_retry_times'],
+        config['iib_skopeo_retry_delay'],
+    ) == expected
+
+
 @patch('os.path.isfile', return_value=False)
 def test_configure_celery_with_classes(mock_isfile):
     celery_app = celery.Celery()

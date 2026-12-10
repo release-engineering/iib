@@ -2,6 +2,7 @@
 import inspect
 import json
 import os
+import subprocess
 from types import SimpleNamespace
 from contextlib import nullcontext
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 
 from iib.exceptions import ArtifactNotFoundError, IIBError, FileNotFoundInImageError
 from iib.workers.tasks import containerized_utils as cu
+from iib.workers.tasks import build, utils
 from iib.workers.tasks.containerized_utils import (
     ChainedBuildSource,
     get_iib_output_request_id,
@@ -942,29 +944,159 @@ def test_finalize_throwaway_publishes_pinned_artifact_without_retaining_ref(monk
 
 @pytest.mark.parametrize('token', [None, 'user:token'])
 def test_copy_overwrite_image(monkeypatch, token):
-    def check_copy(cmd, exc_msg):
-        assert cmd[:6] == [
+    def check_copy(cmd, params, exc_msg):
+        assert params == {'timeout': 300}
+        assert cmd[:10] == [
             'skopeo',
             '--command-timeout',
             '5m',
             'copy',
+            '--retry-times',
+            '2',
+            '--retry-delay',
+            '5s',
             '--all',
             '--preserve-digests',
         ]
         assert cmd[-2:] == ['docker://quay.io/build@sha256:abc', 'docker://quay.io/catalog:v1']
+        auth_args = cmd[10:-2]
         if token:
-            assert cmd[6] == '--dest-authfile'
-            authfile = Path(cmd[7])
+            auth_flag, auth_path = auth_args
+            assert auth_flag == '--dest-authfile'
+            authfile = Path(auth_path)
             assert authfile.stat().st_mode & 0o077 == 0
             assert json.loads(authfile.read_text()) == {
                 'auths': {'quay.io': {'auth': 'dXNlcjp0b2tlbg=='}}
             }
         else:
-            assert len(cmd) == 8
+            assert not auth_args
 
-    monkeypatch.setattr(cu, 'get_worker_config', lambda: {'iib_skopeo_timeout': '5m'})
-    monkeypatch.setattr(cu, 'run_cmd', check_copy)
+    monkeypatch.setattr(
+        utils,
+        'get_worker_config',
+        lambda: {
+            'iib_skopeo_timeout': '30s',
+            'iib_skopeo_copy_timeout': '5m',
+            'iib_skopeo_retry_times': 2,
+            'iib_skopeo_retry_delay': '5s',
+        },
+    )
+    monkeypatch.setattr(utils, 'run_cmd', check_copy)
     cu._copy_overwrite_image('quay.io/build@sha256:abc', 'quay.io/catalog:v1', token)
+
+
+@pytest.mark.parametrize('overwrite', [False, True])
+@pytest.mark.parametrize(
+    'stderr, retries_left',
+    [
+        ('checking whether a blob sha256:abc exists in registry/repo: StatusCode: 408, ""', 3),
+        (
+            'level=warning msg="Failed, retrying in 1s ... (1/4). Error: writing blob: EOF"\n'
+            'level=fatal msg="checking whether a blob sha256:abc exists in registry/repo: '
+            'StatusCode: 408, ""',
+            2,
+        ),
+        ('writing blob: Post "https://registry/v2/catalog/blobs/uploads/": EOF', 3),
+        ('level=fatal msg="writing blob: Patch: context deadline exceeded"', 3),
+        ('Error: writing blob: write tcp: use of closed network connection', 3),
+        ('Manifest list must be converted: Instructed to preserve digests', None),
+        (
+            'level=warning msg="Failed, retrying in 1s ... (1/4). Error: writing blob: EOF"\n'
+            'Error: checking whether a blob sha256:abc exists in registry/repo: '
+            'StatusCode: 403, ""',
+            None,
+        ),
+    ],
+)
+def test_skopeo_copy_retries_transient_final_errors(monkeypatch, overwrite, stderr, retries_left):
+    source = 'registry/build@sha256:abc'
+    dest = 'registry/catalog:v1'
+    copy = cu._copy_overwrite_image if overwrite else build._skopeo_copy
+    clock = mock.Mock()
+    clock.monotonic.side_effect = [100, 120, 125]
+    monkeypatch.setattr(utils, 'time', clock)
+    failed = subprocess.CompletedProcess([], 1, stdout='', stderr=stderr)
+    succeeded = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+    with mock.patch.object(utils.subprocess, 'run', side_effect=[failed, succeeded]) as run:
+        if overwrite:
+            args = (source, dest, 'user:token')
+        else:
+            args = (f'docker://{source}', f'docker://{dest}')
+
+        if retries_left is not None:
+            copy(*args)
+            assert run.call_count == 2
+            clock.sleep.assert_called_once_with(5)
+            first_cmd, retry_cmd = (call.args[0] for call in run.call_args_list)
+            assert [call.kwargs['timeout'] for call in run.call_args_list] == [300, 275]
+            assert first_cmd[2] == '300s'
+            assert retry_cmd[2] == '275000ms'
+            expected_retry = first_cmd.copy()
+            expected_retry[2] = '275000ms'
+            expected_retry[5] = str(retries_left)
+            assert retry_cmd == expected_retry
+        else:
+            with pytest.raises(IIBError):
+                copy(*args)
+            run.assert_called_once()
+            clock.sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'timeout, times, retry_times, native_retries, expected_timeouts, expected_sleep',
+    [
+        ('2h', [100, 3700, 3705], 1, 0, ['2h', '3595000ms'], True),
+        ('300s', [100, 130, 135, 170, 175], 2, 0, ['300s', '265000ms', '225000ms'], True),
+        ('0s', [100, 130, 135, 170, 175], 2, 0, ['0s', '0s', '0s'], True),
+        ('300s', [100], 0, 0, ['300s'], False),
+        ('300s', [100], 2, 2, ['300s'], False),
+        ('300s', [100, 396], 4, 0, ['300s'], False),
+        ('300s', [100, 394, 401], 4, 0, ['300s'], True),
+        ('2h', [100, 7300], 4, 0, ['2h'], False),
+    ],
+)
+def test_skopeo_copy_stops_when_either_budget_is_exhausted(
+    monkeypatch, timeout, times, retry_times, native_retries, expected_timeouts, expected_sleep
+):
+    clock = mock.Mock()
+    clock.monotonic.side_effect = times
+    monkeypatch.setattr(utils, 'time', clock)
+    config = utils.get_worker_config()
+    monkeypatch.setattr(
+        utils,
+        'get_worker_config',
+        lambda: {
+            **config,
+            'iib_skopeo_retry_times': retry_times,
+            'iib_skopeo_copy_timeout': timeout,
+        },
+    )
+    stderr = (
+        'level=warning msg="Failed, retrying in 1s ... (1/2). Error: writing blob: EOF"\n'
+        * native_retries
+        + 'Error: writing blob: context deadline exceeded'
+    )
+    failed = subprocess.CompletedProcess([], 1, stdout='', stderr=stderr)
+
+    with mock.patch.object(utils.subprocess, 'run', return_value=failed) as run:
+        with pytest.raises(IIBError, match='context deadline exceeded'):
+            cu._copy_overwrite_image('registry/build@sha256:abc', 'registry/catalog:v1', None)
+
+    assert [call.args[0][2] for call in run.call_args_list] == expected_timeouts
+    assert [int(call.args[0][5]) for call in run.call_args_list] == list(
+        range(retry_times, retry_times - len(expected_timeouts), -1)
+    )
+    assert clock.sleep.called == expected_sleep
+    if timeout == '0s':
+        assert all(call.kwargs['timeout'] is None for call in run.call_args_list)
+
+
+def test_skopeo_process_timeout_stops_copy(monkeypatch):
+    run = mock.Mock(side_effect=subprocess.TimeoutExpired('skopeo', 300))
+    monkeypatch.setattr(utils.subprocess, 'run', run)
+    with pytest.raises(IIBError, match='Failed to publish .*: copy timeout of 300s exceeded'):
+        cu._copy_overwrite_image('registry/build@sha256:abc', 'registry/catalog:v1', None)
+    run.assert_called_once()
 
 
 def test_reject_escaping_symlinks_allows_tree_without_symlinks(tmp_path):

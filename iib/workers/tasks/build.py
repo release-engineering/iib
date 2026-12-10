@@ -60,6 +60,7 @@ from iib.workers.tasks.utils import (
     request_logger,
     reset_docker_config,
     run_cmd,
+    run_skopeo_copy,
     set_registry_token,
     skopeo_inspect,
     RequestConfigAddRm,
@@ -672,13 +673,6 @@ def _push_image(request_id: int, arch: str) -> None:
         _skopeo_copy(destination, destination, exc_msg=exc_msg)
 
 
-@retry(
-    before_sleep=before_sleep_log(log, logging.WARNING),
-    reraise=True,
-    retry=retry_if_exception_type(IIBError),
-    stop=stop_after_attempt(worker_config.iib_total_attempts),
-    wait=wait_exponential(worker_config.iib_retry_multiplier),
-)
 def _skopeo_copy(
     source: str,
     destination: str,
@@ -694,17 +688,16 @@ def _skopeo_copy(
     :param str exc_msg: a custom exception message to provide
     :raises IIBError: if the copy fails
     """
-    skopeo_timeout = get_worker_config()['iib_skopeo_timeout']
     log.debug('Copying the container image %s to %s', source, destination)
-    cmd = ['skopeo', '--command-timeout', skopeo_timeout, 'copy', '--format', 'v2s2']
+    args = ['--format', 'v2s2']
     if copy_all:
-        cmd.append('--all')
+        args.append('--all')
     # OCI layout does not support signatures
     if destination.startswith('oci:'):
-        cmd.append('--remove-signatures')
-    cmd.extend([source, destination])
+        args.append('--remove-signatures')
+    args.extend([source, destination])
 
-    run_cmd(cmd, exc_msg=exc_msg or f'Failed to copy {source} to {destination}')
+    run_skopeo_copy(args, exc_msg=exc_msg or f'Failed to copy {source} to {destination}')
 
 
 def _verify_index_image(
