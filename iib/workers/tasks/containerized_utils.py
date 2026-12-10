@@ -68,6 +68,7 @@ from iib.workers.tasks.utils import (
     get_image_label,
     get_resolved_image,
     run_cmd,
+    run_skopeo_copy,
     sanitize_log_text,
     set_registry_token,
     skopeo_inspect,
@@ -1315,19 +1316,18 @@ def _copy_overwrite_image(candidate: str, destination: str, token: Optional[str]
     :param Optional[str] token: Destination registry credentials in ``user:password`` format
     :raises IIBError: If skopeo fails to copy the image
     """
-    timeout = get_worker_config()['iib_skopeo_timeout']
     # --all copies every architecture; --preserve-digests keeps the manifest
     # list digest equal to the digest used for the idb-D artifact tag.
-    cmd = ['skopeo', '--command-timeout', timeout, 'copy', '--all', '--preserve-digests']
+    args = ['--all', '--preserve-digests']
     with tempfile.NamedTemporaryFile(mode='w') if token else nullcontext() as authfile:
         if authfile is not None and token:
             registry = ImageName.parse(destination).registry
             auth = base64.b64encode(token.encode()).decode()
             json.dump({'auths': {registry: {'auth': auth}}}, authfile)
             authfile.flush()
-            cmd.extend(['--dest-authfile', authfile.name])
-        run_cmd(
-            [*cmd, f'docker://{candidate}', f'docker://{destination}'],
+            args.extend(['--dest-authfile', authfile.name])
+        run_skopeo_copy(
+            [*args, f'docker://{candidate}', f'docker://{destination}'],
             exc_msg=f'Failed to publish {candidate} to {destination}',
         )
 

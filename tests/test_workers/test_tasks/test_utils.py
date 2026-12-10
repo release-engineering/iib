@@ -936,14 +936,17 @@ def test_run_cmd_git_clone_sanitized_success(mock_sub_run, protocol, caplog) -> 
     assert expected_log_output in caplog.messages
 
 
+@mock.patch('iib.workers.tasks.utils.get_worker_config')
 @mock.patch('iib.workers.tasks.utils.run_cmd')
-def test_skopeo_inspect(mock_run_cmd):
+def test_skopeo_inspect(mock_run_cmd, mock_get_worker_config):
+    mock_get_worker_config.return_value.iib_skopeo_timeout = '30s'
+    mock_get_worker_config.return_value.iib_skopeo_copy_timeout = '5m'
     mock_run_cmd.return_value = '{"Name": "some-image"}'
     image = 'docker://some-image:latest'
     rv = utils.skopeo_inspect(image)
     assert rv == {"Name": "some-image"}
     skopeo_args = mock_run_cmd.call_args[0][0]
-    expected = ['skopeo', '--command-timeout', '300s', 'inspect', image]
+    expected = ['skopeo', '--command-timeout', '30s', 'inspect', image]
     assert skopeo_args == expected
 
 

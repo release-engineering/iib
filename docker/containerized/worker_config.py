@@ -89,7 +89,17 @@ class ContainerizedConfig(DevelopmentConfig):
     # ===================================================================
     iib_aws_s3_bucket_name: Optional[str] = os.getenv('IIB_AWS_S3_BUCKET_NAME')
     iib_greenwave_url: Optional[str] = os.getenv('IIB_GREENWAVE_URL')
-    iib_skopeo_timeout: str = os.getenv('IIB_SKOPEO_TIMEOUT', '300s')
+    iib_skopeo_timeout: str = os.getenv('IIB_SKOPEO_TIMEOUT', DevelopmentConfig.iib_skopeo_timeout)
+    iib_skopeo_copy_timeout: str = os.getenv(
+        'IIB_SKOPEO_COPY_TIMEOUT',
+        os.getenv('IIB_SKOPEO_TIMEOUT', DevelopmentConfig.iib_skopeo_copy_timeout),
+    )
+    iib_skopeo_retry_times: int = int(
+        os.getenv('IIB_SKOPEO_RETRY_TIMES', DevelopmentConfig.iib_skopeo_retry_times)
+    )
+    iib_skopeo_retry_delay: str = os.getenv(
+        'IIB_SKOPEO_RETRY_DELAY', DevelopmentConfig.iib_skopeo_retry_delay
+    )
     iib_oras_pull_attempts: int = int(
         os.getenv('IIB_ORAS_PULL_ATTEMPTS', str(Config.iib_oras_pull_attempts))
     )

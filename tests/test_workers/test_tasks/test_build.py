@@ -673,40 +673,32 @@ def test_push_image(mock_sc, mock_si, mock_run_cmd, mock_glps, schema_version):
 
 
 @pytest.mark.parametrize('copy_all', (False, True))
-@mock.patch('iib.workers.tasks.build.run_cmd')
+@mock.patch('iib.workers.tasks.utils.run_cmd')
 def test_skopeo_copy(mock_run_cmd, copy_all):
     destination = 'some_destination'
     build._skopeo_copy(destination, destination, copy_all=copy_all)
-    skopeo_args = mock_run_cmd.mock_calls[0][1][0]
+    expected = [
+        'skopeo',
+        '--command-timeout',
+        '300s',
+        'copy',
+        '--retry-times',
+        '4',
+        '--retry-delay',
+        '0s',
+        '--format',
+        'v2s2',
+    ]
     if copy_all:
-        expected = [
-            'skopeo',
-            '--command-timeout',
-            '300s',
-            'copy',
-            '--format',
-            'v2s2',
-            '--all',
-            destination,
-            destination,
-        ]
-    else:
-        expected = [
-            'skopeo',
-            '--command-timeout',
-            '300s',
-            'copy',
-            '--format',
-            'v2s2',
-            destination,
-            destination,
-        ]
-    assert skopeo_args == expected
-    mock_run_cmd.assert_called_once()
+        expected.append('--all')
+    expected.extend([destination, destination])
+    mock_run_cmd.assert_called_once_with(
+        expected, params={'timeout': 300}, exc_msg=f'Failed to copy {destination} to {destination}'
+    )
 
 
 @pytest.mark.parametrize('copy_all', (False, True))
-@mock.patch('iib.workers.tasks.build.run_cmd')
+@mock.patch('iib.workers.tasks.utils.run_cmd')
 def test_skopeo_copy_to_oci_removes_signatures(mock_run_cmd, copy_all):
     source = 'docker://registry.example.com/image:latest'
     destination = 'oci:/tmp/some-oci-dir'
@@ -717,14 +709,14 @@ def test_skopeo_copy_to_oci_removes_signatures(mock_run_cmd, copy_all):
     mock_run_cmd.assert_called_once()
 
 
-@mock.patch('iib.workers.tasks.build.run_cmd')
-def test_skopeo_copy_fail_max_retries(mock_run_cmd):
+@mock.patch('iib.workers.tasks.utils.run_cmd')
+def test_skopeo_copy_propagates_failure_without_retrying_command(mock_run_cmd):
     match_str = 'Something went wrong'
     mock_run_cmd.side_effect = IIBError(match_str)
     destination = 'some_destination'
     with pytest.raises(IIBError, match=match_str):
         build._skopeo_copy(destination, destination)
-        assert mock_run_cmd.call_count == worker_config.iib_total_attempts
+    mock_run_cmd.assert_called_once()
 
 
 @mock.patch('iib.workers.tasks.build.run_cmd')
