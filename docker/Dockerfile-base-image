@@ -4,7 +4,7 @@
 # Start from Red Hat's UBI9 Buildah image (9.9), which includes a consistent
 # Buildah, netavark, and aardvark-dns package set. The current UBI repos publish
 # an aardvark-dns epoch that does not satisfy netavark's dependency.
-FROM registry.access.redhat.com/ubi9/buildah@sha256:1e24daf13254953da8bb2ccf7c9ea0cbed9ea44fed333e38476d81a100284ab8
+FROM registry.access.redhat.com/ubi9/buildah@sha256:b9150640dc2b5acadffa66a68de3955ee7913bc5355bbb5e95446649b2a09b6b
 LABEL maintainer="Red Hat - EXD"
 
 # Keep the preinstalled container-tool stack intact. Installing Podman now reuses
