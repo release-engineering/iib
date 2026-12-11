@@ -35,7 +35,7 @@ def _mock_catalog_binding():
         mock.patch.object(containerized_utils, 'catalog_tree', return_value='b' * 40),
         mock.patch.object(containerized_utils, 'catalog_producer', return_value=AnyProducer()),
         mock.patch.object(containerized_utils, 'retain_catalog_revision'),
-        mock.patch.object(containerized_utils, 'run_cmd'),
+        mock.patch.object(containerized_utils, 'run_git_read'),
         mock.patch.object(containerized_utils, 'read_published_index_db_artifact'),
         mock.patch.object(containerized_utils, 'verify_existing_index_db_artifact'),
     ):

@@ -375,6 +375,10 @@ The custom configuration options for the Celery workers are listed below:
   configuration documentation.
 * `iib_api_timeout` - the timeout in seconds for HTTP requests to the REST API. This defaults to
   `120` seconds.
+* `iib_git_retry_times` - maximum retries after the first network Git command (default 3).
+  Set to 0 to disable retries. The containerized worker accepts `IIB_GIT_RETRY_TIMES`.
+* `iib_git_retry_delay` - maximum delay in seconds between Git attempts (default 2).
+  Each retry waits a random duration from zero to this limit. Set with `IIB_GIT_RETRY_DELAY`.
 * `iib_gitlab_api_timeout` - the timeout in seconds for GitLab API requests to create, close, or
   merge a merge request, or revert a merged commit. This defaults to `30` seconds.
 * `iib_api_url` - the URL to the IIB REST API (e.g. `https://iib.domain.local/api/v1/`).

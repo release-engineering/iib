@@ -35,7 +35,7 @@ from iib.workers.dogpile_cache import (
     skopeo_inspect_should_use_cache,
 )
 
-from iib.exceptions import ArtifactNotFoundError, IIBError, ExternalServiceError
+from iib.exceptions import ArtifactNotFoundError, IIBError, ExternalServiceError, TransientGitError
 from iib.workers.config import get_worker_config
 from iib.workers.s3_utils import upload_file_to_s3_bucket
 from iib.workers.api_utils import set_request_state
@@ -1247,6 +1247,37 @@ def _sanitize_cmd_log(cmd: List[str]) -> List[str]:
     return [sanitize_log_text(arg) for arg in cmd]
 
 
+def _transient_git_failure(cmd: List[str], stderr: str) -> bool:
+    """Classify transport failures for the network Git subcommands used by IIB."""
+    args = cmd[3:] if cmd[1:2] == ['-C'] else cmd[1:]
+    if not args or args[0] not in {'ls-remote', 'fetch', 'clone', 'push'}:
+        return False
+    detail = stderr.lower()
+    # Git can report a disconnect after an explicit rejection. Check the
+    # rejection first so the trailing transport error cannot trigger a retry.
+    if re.search(
+        r'authentication failed|access denied|permission denied|non-fast-forward'
+        r'|\[rejected\]|cannot lock ref',
+        detail,
+    ):
+        return False
+    statuses = re.findall(r'(?:returned error:|rpc failed; http) ([45]\d\d)\b', detail)
+    if any(code not in {'408', '429', '500', '502', '503', '504'} for code in statuses):
+        return False
+    if 'pre-receive hook declined' in detail:
+        return args[0] == 'push' and 'internal api unreachable' in detail
+    if statuses:
+        return True
+    return bool(
+        re.search(
+            r'could not resolve (?:host|hostname)|temporary failure in name resolution'
+            r'|connection (?:was )?reset|timed out|timeout was reached|broken pipe'
+            r'|the remote end hung up unexpectedly',
+            detail,
+        )
+    )
+
+
 def run_cmd(
     cmd: List[str],
     params: Optional[Dict[str, Any]] = None,
@@ -1296,6 +1327,8 @@ def run_cmd(
                 ' database: error removing operator package' in response.stderr
             ):
                 raise IIBError("Error deleting packages from database")
+        elif cmd[0] == 'git' and _transient_git_failure(cmd, response.stderr):
+            raise TransientGitError(exc_msg)
         elif cmd[0] == 'buildah':
             # Check for HTTP 403 or 50X errors on buildah
             network_regexes = [

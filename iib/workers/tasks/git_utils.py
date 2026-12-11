@@ -6,26 +6,175 @@ import os
 import tempfile
 import shutil
 import time
-from typing import Any, Dict, Optional, Tuple, List
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, TypeVar
 
 from operator_manifest.operator import ImageName
 import requests
+from requests.exceptions import ChunkedEncodingError
 from tenacity import (
+    Retrying,
     before_sleep_log,
     retry,
     retry_if_exception_type,
     stop_after_attempt,
     wait_incrementing,
+    wait_random,
 )
 from urllib.parse import quote, quote_plus, urlparse
 
 from iib.common.tracing import instrument_tracing
-from iib.exceptions import GitLabSourceBranchNotReadyError, IIBError
-from iib.workers.api_utils import requests_session
+from iib.exceptions import GitLabSourceBranchNotReadyError, IIBError, TransientGitError
+from iib.workers.api_utils import get_requests_session
 from iib.workers.config import get_worker_config
 from iib.workers.tasks.utils import run_cmd, sanitize_log_text
 
 log = logging.getLogger(__name__)
+
+
+# Keep connect retries (including DNS) for all methods. Only reads can be
+# replayed by the adapter after transmission. Writes check their outcome below.
+requests_session = get_requests_session(retry_writes=False)
+T = TypeVar('T')
+_TRANSIENT_HTTP_STATUSES = {408, 500, 502, 503, 504}
+
+
+def _gitlab_write(
+    send: Callable[[], requests.Response],
+    finish: Callable[[requests.Response], T],
+    confirm: Callable[[], Optional[T]],
+    *,
+    retries: int,
+    delay: int,
+    retry_statuses: Set[int],
+) -> T:
+    """Recover the result of a GitLab write when its response is inconclusive.
+
+    Each endpoint supplies two ways to obtain its result. ``finish`` handles
+    the write response. ``confirm`` reads the current state and returns the
+    same result if the change is visible, or None if it is still unconfirmed.
+    """
+
+    def check_outcome() -> Optional[T]:
+        try:
+            return confirm()
+        except requests.RequestException as exc:
+            raise IIBError(f'Could not verify GitLab write: {sanitize_log_text(str(exc))}') from exc
+
+    for attempt in range(retries + 1):
+        if attempt:
+            # The last read happened before sleep. If the original write completed
+            # during the delay, this read lets us return without sending it again.
+            confirmed = check_outcome()
+            if confirmed is not None:
+                return confirmed
+
+        failure = None
+        last_attempt = attempt == retries
+        try:
+            response = send()
+            if response.ok:
+                return finish(response)
+            if response.status_code not in retry_statuses:
+                if attempt == 0:
+                    return finish(response)
+                # GitLab can finish the original merge between our GET and the next
+                # PUT, then reject that PUT with 405 because the MR is already merged.
+                # End retries here and let the final read below recover the merge SHA.
+                last_attempt = True
+        except (
+            requests.ConnectionError,
+            requests.Timeout,
+            ChunkedEncodingError,
+            requests.exceptions.JSONDecodeError,
+        ) as exc:
+            failure = exc
+        except requests.RequestException as exc:
+            raise IIBError(f'GitLab API request failed: {sanitize_log_text(str(exc))}') from exc
+
+        # A lost response can follow a successful write. Check immediately so
+        # even the last allowed attempt can return the result GitLab recorded.
+        confirmed = check_outcome()
+        if confirmed is not None:
+            return confirmed
+        if last_attempt:
+            if failure is not None:
+                raise IIBError(
+                    f'GitLab API request failed: {sanitize_log_text(str(failure))}'
+                ) from failure
+            return finish(response)
+        wait = delay * (attempt + 1)
+        log.warning(
+            'GitLab write unconfirmed. Retrying in %ds (retry %d/%d)', wait, attempt + 1, retries
+        )
+        time.sleep(wait)
+    raise ValueError('GitLab retry count must be nonnegative')
+
+
+def _git_retry() -> Retrying:
+    """Bound network retries and jitter their delay across workers."""
+    conf = get_worker_config()
+    return Retrying(
+        retry=retry_if_exception_type(TransientGitError),
+        stop=stop_after_attempt(1 + conf['iib_git_retry_times']),
+        wait=wait_random(max=conf['iib_git_retry_delay']),
+        before_sleep=before_sleep_log(log, logging.WARNING),
+        reraise=True,
+    )
+
+
+def run_git_read(cmd: List[str], exc_msg: Optional[str] = None) -> str:
+    """
+    Run ls-remote or fetch, reusing the same arguments after a transient failure.
+
+    :param cmd: Full Git command, including the executable and any repository options.
+    :param exc_msg: Optional error message passed to the command runner.
+    :return: Standard output from the successful command.
+    :rtype: str
+    :raises IIBError: If Git reports a permanent error or exhausts the configured retries.
+    """
+    return _git_retry()(run_cmd, cmd, exc_msg=exc_msg)
+
+
+def push_git_commit(repo: str, sha: str, ref: str, *, force: bool = False) -> None:
+    """
+    Push a specific commit to origin and verify the remote ref after a transient error.
+
+    :param repo: Path to the local Git checkout.
+    :param sha: Full commit SHA to use for every push attempt.
+    :param ref: Fully qualified destination ref, for example ``refs/heads/main``.
+    :param force: Allow one force push. Its outcome is checked after a transient error.
+    :return: None on a successful push or confirmation that the ref already points to sha.
+    :rtype: None
+    :raises IIBError: If the push fails permanently, runs out of retries, or its outcome
+        cannot be verified.
+    """
+    options = ['--force'] if force else []
+
+    def push() -> None:
+        try:
+            run_cmd(
+                ['git', '-C', repo, 'push', *options, 'origin', f'{sha}:{ref}'],
+                exc_msg=f'Error pushing commit to {ref}',
+            )
+        except TransientGitError:
+            try:
+                remote = run_git_read(['git', '-C', repo, 'ls-remote', 'origin', ref])
+            except TransientGitError as exc:
+                # ls-remote exhausted its own retries. Propagating TransientGitError
+                # here would retry the push while its remote outcome is still unknown.
+                raise IIBError(f'Could not verify remote ref {ref} after push') from exc
+            if any(line.split() == [sha, ref] for line in remote.splitlines()):
+                return
+            if remote.strip() and ref.startswith('refs/tags/'):
+                raise IIBError(f'Conflicting remote Git tag {ref}')
+            raise
+
+    # The legacy reset-based rollback needs a force push. Never replay it.
+    if force:
+        push()
+    else:
+        _git_retry()(push)
 
 
 @instrument_tracing(span_name="workers.tasks.git_utils.push_configs_to_git")
@@ -173,8 +322,7 @@ def validate_git_remote_branch(repo_url: str, branch: str) -> None:
     :param str branch: The git branch to verify
     :raises IIBError: If the remote repository or branch doesn't exist
     """
-    remote_branch_status = run_cmd(["git", "ls-remote", "--heads", repo_url, branch], strict=False)
-    if not remote_branch_status.strip():
+    if not remote_branch_exists(repo_url, branch):
         raise IIBError(f"Remote branch '{branch}' not found for repo {sanitize_log_text(repo_url)}")
 
 
@@ -220,7 +368,7 @@ def remote_branch_exists(
     # strict=True (default) so a command failure raises IIBError instead of
     # returning empty output that would be misread as "branch absent". The
     # exc_msg deliberately references repo_url, not the token-injected URL.
-    remote_branch_status = run_cmd(
+    remote_branch_status = run_git_read(
         ["git", "ls-remote", "--heads", ls_remote_url, f"refs/heads/{branch}"],
         exc_msg=f"Error checking for remote branch '{branch}' in repo {repo_url}",
     )
@@ -262,11 +410,7 @@ def commit_and_push(
 
     # Push updates
     log.info("Pushing changes to %s branch of %s", branch, sanitize_log_text(repo_url))
-    push_output = run_cmd(
-        ["git", "-C", local_repo_path, "push", "origin", branch],
-        exc_msg=f"Error pushing changes to git repo {repo_url}",
-    )
-    log.info(sanitize_log_text(push_output))
+    push_git_commit(local_repo_path, get_last_commit_sha(local_repo_path), f'refs/heads/{branch}')
 
 
 def resolve_git_url(from_index, index_repo_map: Dict[str, str]) -> Optional[str]:
@@ -349,11 +493,25 @@ def clone_git_repo(
     # Keep reserved characters in the username and token from changing the URL authority.
     remote_url = f"https://{quote(token_name, safe='')}:{quote(token, safe='')}@{base_url}"
 
-    clone_output = run_cmd(
-        ["git", "clone", "--depth", "1", "--branch", branch, remote_url, local_repo_path],
-        exc_msg=f"Error cloning remote repository for {repo_url}",
-    )
-    log.info(sanitize_log_text(clone_output))
+    destination = Path(local_repo_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    def clone() -> None:
+        with tempfile.TemporaryDirectory(dir=destination.parent) as attempt:
+            checkout = Path(attempt) / 'checkout'
+            # This directory becomes the final checkout, including the authenticated origin URL.
+            checkout.mkdir(mode=0o700)
+            run_cmd(
+                ["git", "clone", "--depth", "1", "--branch", branch, remote_url, str(checkout)],
+                exc_msg=f"Error cloning remote repository for {repo_url}",
+            )
+            # Atomic on the same filesystem. An existing nonempty destination is preserved.
+            try:
+                checkout.replace(destination)
+            except OSError as exc:
+                raise IIBError(f'Could not move cloned repository to {destination}') from exc
+
+    _git_retry()(clone)
 
     # Show most recent commit
     last_commit = run_cmd(
@@ -406,11 +564,12 @@ def revert_last_commit(
                 branch,
                 sanitize_log_text(repo_url),
             )
-            force_push_output = run_cmd(
-                ["git", "-C", local_repo_dir, "push", "--force", "origin", branch],
-                exc_msg=f"Error pushing changes to git repo {repo_url}",
+            push_git_commit(
+                local_repo_dir,
+                get_last_commit_sha(local_repo_dir),
+                f'refs/heads/{branch}',
+                force=True,
             )
-            log.info(sanitize_log_text(force_push_output))
         finally:
             # tempfile should have done this already, but just in case
             if os.path.exists(local_repo_dir):
@@ -560,16 +719,68 @@ def _create_gitlab_mr(
         'squash': True,
     }
 
-    try:
-        log.info("Creating merge request via GitLab API for project %s", project_path)
-        response = requests_session.post(
+    timeout = get_worker_config()['iib_gitlab_api_timeout']
+
+    def existing_mr() -> Optional[Dict[str, str]]:
+        response = requests_session.get(
             api_url,
             headers=headers,
-            json=payload,
-            timeout=get_worker_config()['iib_gitlab_api_timeout'],
+            timeout=timeout,
+            params={
+                'state': 'opened',
+                'source_branch': source_branch,
+                'target_branch': target_branch,
+            },
         )
+        response.raise_for_status()
+        matches = response.json()
+        if not isinstance(matches, list):
+            raise IIBError('Invalid response looking up existing merge requests')
+        incomplete = False
+        for mr in matches:
+            if not isinstance(mr, dict):
+                incomplete = True
+                continue
+            source = mr.get('source_branch')
+            target = mr.get('target_branch')
+            if isinstance(source, str) and source and source != source_branch:
+                continue
+            if isinstance(target, str) and target and target != target_branch:
+                continue
+            # A fork can open an MR with the same branch names. IIB creates both
+            # branches in this project, so only a same-project MR belongs to this lookup.
+            source_id = mr.get('source_project_id')
+            target_id = mr.get('target_project_id')
+            known_projects = all(
+                type(project_id) is int and project_id > 0 for project_id in (source_id, target_id)
+            )
+            if known_projects and source_id != target_id:
+                continue
+            iid = mr.get('iid')
+            url = mr.get('web_url')
+            if (
+                source == source_branch
+                and target == target_branch
+                and known_projects
+                and type(iid) is int
+                and iid > 0
+                and isinstance(url, str)
+                and url.strip()
+            ):
+                return {'mr_id': str(iid), 'mr_url': url, 'source_branch': source_branch}
+            incomplete = True
+        # A later entry can confirm the original POST. If none did, an unresolved
+        # candidate prevents us from concluding that it is safe to POST again.
+        if incomplete:
+            raise IIBError('Incomplete candidate looking up existing merge requests')
+        return None
 
+    def finish(response: requests.Response) -> Dict[str, str]:
         if not response.ok:
+            if response.status_code == 409:
+                existing = existing_mr()
+                if existing is not None:
+                    return existing
             try:
                 response_data = response.json()
             except ValueError:
@@ -608,9 +819,14 @@ def _create_gitlab_mr(
 
         return {'mr_id': mr_id, 'mr_url': mr_url, 'source_branch': source_branch}
 
-    except requests.RequestException as e:
-        log.exception("Error creating merge request via GitLab API")
-        raise IIBError(f'GitLab API request failed: {sanitize_log_text(str(e))}')
+    return _gitlab_write(
+        lambda: requests_session.post(api_url, headers=headers, json=payload, timeout=timeout),
+        finish,
+        existing_mr,
+        retries=1,
+        delay=2,
+        retry_statuses=_TRANSIENT_HTTP_STATUSES | {429},
+    )
 
 
 @instrument_tracing(span_name="workers.tasks.git_utils.close_mr")
@@ -771,42 +987,28 @@ def _delete_gitlab_branch(repo_url: str, git_token: str, source_branch: str) -> 
     )
     headers = {'Authorization': f'Bearer {git_token}'}
 
-    # Cleanup runs inline after a successful MR operation, so keep its total
-    # wait short: at most two 3-second requests plus the existing 2-second
-    # retry delay.
-    max_attempts = 2
-    for attempt in range(max_attempts):
-        try:
-            log.info("Deleting source branch %s from %s", source_branch, project_path)
-            response = requests_session.delete(branch_url, headers=headers, timeout=3)
+    def deleted() -> Optional[bool]:
+        response = requests_session.get(branch_url, headers=headers, timeout=3)
+        if response.status_code == 404:
+            return True
+        response.raise_for_status()
+        return None
 
-            # GitLab returns 404 if a previous attempt or remove_source_branch
-            # already deleted it. Treat that as success to make cleanup idempotent.
-            if response.status_code == 404:
-                log.info("Source branch %s is already deleted", source_branch)
-                return
-
-            if response.ok:
-                log.info("Successfully deleted source branch %s", source_branch)
-                return
-
-            retryable = response.status_code == 429 or response.status_code >= 500
-            if retryable and attempt < max_attempts - 1:
-                wait_time = 2 * (attempt + 1)
-                time.sleep(wait_time)
-                continue
-
+    def finish(response: requests.Response) -> bool:
+        if response.status_code != 404 and not response.ok:
             raise IIBError(
                 f'Failed to delete source branch {source_branch}: {response.status_code}'
             )
-        except requests.RequestException as e:
-            if attempt < max_attempts - 1:
-                wait_time = 2 * (attempt + 1)
-                time.sleep(wait_time)
-                continue
+        return True
 
-            log.exception("Error deleting source branch via GitLab API")
-            raise IIBError(f'GitLab API request failed: {sanitize_log_text(str(e))}')
+    _gitlab_write(
+        lambda: requests_session.delete(branch_url, headers=headers, timeout=3),
+        finish,
+        deleted,
+        retries=1,
+        delay=2,
+        retry_statuses={408, 429, *range(500, 600)},
+    )
 
 
 def _close_gitlab_mr(repo_url: str, git_token: str, mr_id: str) -> None:
@@ -828,28 +1030,25 @@ def _close_gitlab_mr(repo_url: str, git_token: str, mr_id: str) -> None:
 
     payload = {'state_event': 'close'}
 
-    try:
-        log.info("Closing merge request %s via GitLab API", mr_id)
-        response = requests_session.put(
-            api_url,
-            headers=headers,
-            json=payload,
-            timeout=get_worker_config()['iib_gitlab_api_timeout'],
-        )
+    timeout = get_worker_config()['iib_gitlab_api_timeout']
 
+    def closed() -> Optional[bool]:
+        state = _get_gitlab_mr(repo_url, git_token, mr_id, timeout)['state']
+        return True if state == 'closed' else None
+
+    def finish(response: requests.Response) -> bool:
         if not response.ok:
-            log.error(
-                'Failed to close merge request. Status: %d, Response: %s',
-                response.status_code,
-                sanitize_log_text(response.text),
-            )
             raise IIBError(f'Failed to close merge request: {response.status_code}')
+        return True
 
-        log.info("Successfully closed merge request %s", mr_id)
-
-    except requests.RequestException as e:
-        log.exception("Error closing merge request via GitLab API")
-        raise IIBError(f'GitLab API request failed: {sanitize_log_text(str(e))}')
+    _gitlab_write(
+        lambda: requests_session.put(api_url, headers=headers, json=payload, timeout=timeout),
+        finish,
+        closed,
+        retries=3,
+        delay=3,
+        retry_statuses=_TRANSIENT_HTTP_STATUSES,
+    )
 
 
 @instrument_tracing(span_name="workers.tasks.git_utils.merge_mr")
@@ -875,7 +1074,9 @@ def merge_mr(mr_details: Dict[str, str], repo_url: str) -> str:
     return merge_commit_sha
 
 
-def revert_merged_commit(repo_url: str, branch: str, merge_sha: str) -> None:
+def revert_merged_commit(
+    repo_url: str, branch: str, merge_sha: str, mr_id: Optional[str] = None
+) -> None:
     """
     Revert the commit introduced by a merge request on its target branch.
 
@@ -886,19 +1087,98 @@ def revert_merged_commit(repo_url: str, branch: str, merge_sha: str) -> None:
     :param str repo_url: Git repository URL.
     :param str branch: Target branch on which to create the revert commit.
     :param str merge_sha: SHA of the merge or squash commit.
+    :param str mr_id: Project-local IID of the merged MR, if known.
     :raises IIBError: If GitLab rejects the revert.
     """
     api_url, project_path = _extract_gitlab_info(repo_url)
     _, token = get_git_token(repo_url)
-    url = f'{api_url}/projects/{quote_plus(project_path)}/repository/commits/{merge_sha}/revert'
-    response = requests_session.post(
-        url,
-        headers={'Authorization': f'Bearer {token}'},
-        json={'branch': branch},
-        timeout=get_worker_config()['iib_gitlab_api_timeout'],
+    commits_url = f'{api_url}/projects/{quote_plus(project_path)}/repository/commits'
+    url = f'{commits_url}/{merge_sha}/revert'
+    headers = {'Authorization': f'Bearer {token}'}
+    timeout = get_worker_config()['iib_gitlab_api_timeout']
+
+    # This checkpoint bounds verification even if another publisher advances the branch.
+    # Failure to take it should not prevent the single rollback attempt.
+    before = None
+    try:
+        head = requests_session.get(
+            f"{commits_url}/{quote(branch, safe='')}",
+            headers=headers,
+            timeout=timeout,
+        )
+        head.raise_for_status()
+        commit = head.json()
+        if isinstance(commit, dict) and isinstance(commit.get('id'), str):
+            before = commit['id']
+    except requests.RequestException:
+        pass
+    if not before:
+        log.warning('Could not record the tip of %s before reverting %s', branch, merge_sha)
+
+    def reverted() -> Optional[bool]:
+        if not before:
+            raise IIBError(f'Cannot verify revert of {merge_sha} without the original branch tip')
+        markers: Tuple[str, ...] = (f'\nThis reverts commit {merge_sha}',)
+        if mr_id:
+            markers += (f'\nThis reverts merge request !{mr_id}',)
+
+        # Walk only the target branch's first-parent chain, newest first. The
+        # next batch starts at a pinned parent so concurrent pushes cannot shift it.
+        next_sha = None
+        page_size = 100
+        matched = False
+        while True:
+            history = requests_session.get(
+                commits_url,
+                params={
+                    'ref_name': f'{before}..{next_sha or branch}',
+                    'first_parent': 'true',
+                    'order': 'topo',
+                    'per_page': str(page_size),
+                },
+                headers=headers,
+                timeout=timeout,
+            )
+            history.raise_for_status()
+            batch = history.json()
+            if not isinstance(batch, list):
+                raise IIBError(f'Invalid commit history verifying revert of {merge_sha}')
+            for entry in batch:
+                message = entry.get('message') if isinstance(entry, dict) else None
+                if not isinstance(message, str):
+                    raise IIBError(
+                        f'Cannot verify revert of {merge_sha}: expected a commit '
+                        'with a string message'
+                    )
+                sha = entry.get('id')
+                if not sha or sha == before or (next_sha and sha != next_sha):
+                    return None
+                parents = entry.get('parent_ids')
+                if not isinstance(parents, list) or not parents or not isinstance(parents[0], str):
+                    return None
+                matched = matched or message.rstrip().removesuffix('.').endswith(markers)
+                next_sha = parents[0]
+                if next_sha == before:
+                    return True if matched else None
+            if len(batch) < page_size:
+                # A rewritten or incomplete history cannot confirm this operation.
+                return None
+
+    def finish(response: requests.Response) -> bool:
+        if not response.ok:
+            raise IIBError(f'Failed to revert {merge_sha} on {branch}: HTTP {response.status_code}')
+        return True
+
+    _gitlab_write(
+        lambda: requests_session.post(
+            url, headers=headers, json={'branch': branch}, timeout=timeout
+        ),
+        finish,
+        reverted,
+        retries=0,
+        delay=0,
+        retry_statuses=_TRANSIENT_HTTP_STATUSES,
     )
-    if not response.ok:
-        raise IIBError(f'Failed to revert {merge_sha} on {branch}: HTTP {response.status_code}')
 
 
 def _merge_gitlab_mr(repo_url: str, git_token: str, mr_id: str, max_retries: int = 3) -> str:
@@ -926,63 +1206,28 @@ def _merge_gitlab_mr(repo_url: str, git_token: str, mr_id: str, max_retries: int
 
     payload = {'squash': True, 'should_remove_source_branch': True}
 
-    retryable_codes = {406, 409, 500, 502, 503, 504}
+    timeout = get_worker_config()['iib_gitlab_api_timeout']
 
-    for attempt in range(max_retries + 1):
-        try:
-            log.info("Merging merge request %s via GitLab API (attempt %d)", mr_id, attempt + 1)
-            response = requests_session.put(
-                merge_url,
-                headers=headers,
-                json=payload,
-                timeout=get_worker_config()['iib_gitlab_api_timeout'],
-            )
+    def merged_sha(mr: Dict[str, Any]) -> str:
+        sha = mr.get('merge_commit_sha') or mr.get('squash_commit_sha')
+        if mr.get('state') != 'merged' or not sha:
+            raise IIBError(f'GitLab did not confirm a merged commit for MR {mr_id}')
+        return sha
 
-            if response.ok:
-                mr_data = response.json()
-                # GitLab may return merge_commit_sha for a merge commit or only
-                # squash_commit_sha for a fast-forward squash. We need the commit
-                # actually added to the target branch for a possible later revert.
-                merge_commit_sha = mr_data.get('merge_commit_sha') or mr_data.get(
-                    'squash_commit_sha'
-                )
-                if mr_data.get('state') != 'merged' or not merge_commit_sha:
-                    raise IIBError(f'GitLab did not confirm a merged commit for MR {mr_id}')
-                log.info(
-                    "Successfully merged merge request %s, commit: %s", mr_id, merge_commit_sha
-                )
-                return merge_commit_sha
+    def merged() -> Optional[str]:
+        mr = _get_gitlab_mr(repo_url, git_token, mr_id, timeout)
+        return merged_sha(mr) if mr['state'] == 'merged' else None
 
-            if response.status_code in retryable_codes and attempt < max_retries:
-                wait_time = 5 * (attempt + 1)
-                log.warning(
-                    'Transient error merging MR %s (HTTP %d). Retrying in %ds...',
-                    mr_id,
-                    response.status_code,
-                    wait_time,
-                )
-                time.sleep(wait_time)
-                continue
-
-            log.error(
-                'Failed to merge merge request. Status: %d, Response: %s',
-                response.status_code,
-                sanitize_log_text(response.text),
-            )
+    def finish(response: requests.Response) -> str:
+        if not response.ok:
             raise IIBError(f'Failed to merge merge request {mr_id}: HTTP {response.status_code}')
+        return merged_sha(response.json())
 
-        except requests.RequestException as e:
-            if attempt < max_retries:
-                wait_time = 5 * (attempt + 1)
-                log.warning(
-                    'Network error merging MR %s: %s. Retrying in %ds...',
-                    mr_id,
-                    e,
-                    wait_time,
-                )
-                time.sleep(wait_time)
-                continue
-            log.exception("Error merging merge request via GitLab API")
-            raise IIBError(f'GitLab API request failed: {sanitize_log_text(str(e))}')
-
-    raise IIBError(f'Failed to merge merge request {mr_id} after {max_retries + 1} attempts')
+    return _gitlab_write(
+        lambda: requests_session.put(merge_url, headers=headers, json=payload, timeout=timeout),
+        finish,
+        merged,
+        retries=max_retries,
+        delay=5,
+        retry_statuses=_TRANSIENT_HTTP_STATUSES | {406, 409},
+    )

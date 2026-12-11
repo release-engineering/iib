@@ -24,11 +24,12 @@ log = logging.getLogger(__name__)
 config = get_worker_config()
 
 
-def get_requests_session(auth: bool = False) -> requests.Session:
+def get_requests_session(auth: bool = False, *, retry_writes: bool = True) -> requests.Session:
     """
     Create a requests session with authentication (when enabled).
 
     :param bool auth: configure authentication on the session
+    :param bool retry_writes: allow urllib3 to replay idempotent writes after sending them
     :return: the configured requests session
     :rtype: requests.Session
     """
@@ -38,7 +39,15 @@ def get_requests_session(auth: bool = False) -> requests.Session:
             mutual_authentication=requests_kerberos.OPTIONAL
         )
     retry = Retry(
-        total=3, read=3, connect=3, backoff_factor=3, status_forcelist=(408, 500, 502, 503, 504)
+        total=3,
+        read=3,
+        connect=3,
+        backoff_factor=3,
+        status_forcelist=(408, 500, 502, 503, 504),
+        allowed_methods=Retry.DEFAULT_ALLOWED_METHODS
+        if retry_writes
+        else frozenset({'GET', 'HEAD'}),
+        other=None if retry_writes else 0,
     )
     adapter = requests.adapters.HTTPAdapter(max_retries=retry)
     session.mount('http://', adapter)
