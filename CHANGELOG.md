@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## 10.0.2
+
+Release tag `ocp-v10.0.2`.
+
+### Changed
+
+* Include OPM v1.67.0, v1.69.0, v1.73.0, and v1.74.0 in the base image for
+  OpenShift 4.23 and 5.0 through 5.2, as first shipped in `ocp-v10.0.1-1`.
+
+### Fixed
+
+* Retry failed ORAS pulls of `index.db` artifacts with exponential backoff. Remove incomplete
+  downloads and stop immediately when the registry confirms an artifact is missing.
+* Retry transient Skopeo copy failures during staging and digest-preserving publication.
+  Skopeo and IIB share one retry limit and timeout for each copy.
+
 ## 10.0.1
 
 Tagged `ocp-v10.0.1`.
