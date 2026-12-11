@@ -693,7 +693,10 @@ def test_skopeo_copy(mock_run_cmd, copy_all):
         expected.append('--all')
     expected.extend([destination, destination])
     mock_run_cmd.assert_called_once_with(
-        expected, params={'timeout': 300}, exc_msg=f'Failed to copy {destination} to {destination}'
+        expected,
+        params={'timeout': 300},
+        exc_msg=f'Failed to copy {destination} to {destination}',
+        on_error=mock.ANY,
     )
 
 
