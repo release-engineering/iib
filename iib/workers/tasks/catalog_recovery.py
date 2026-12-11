@@ -15,7 +15,14 @@ from typing import Optional
 
 from iib.exceptions import IIBError
 from iib.workers.config import get_worker_config
-from iib.workers.tasks.git_utils import close_mr, create_mr, merge_mr, wait_for_mr_to_be_mergeable
+from iib.workers.tasks.git_utils import (
+    close_mr,
+    create_mr,
+    merge_mr,
+    push_git_commit,
+    run_git_read,
+    wait_for_mr_to_be_mergeable,
+)
 from iib.workers.tasks.utils import (
     get_resolved_image,
     run_cmd,
@@ -28,7 +35,8 @@ log = logging.getLogger(__name__)
 
 def _git(repo: str, *args: str) -> str:
     """Run Git in a catalog checkout and return its output."""
-    return run_cmd(
+    run = run_git_read if args[0] in {'ls-remote', 'fetch'} else run_cmd
+    return run(
         ['git', '-C', repo, *args], exc_msg=f'Git catalog operation failed: {args[0]}'
     ).strip()
 
@@ -81,7 +89,7 @@ def retain_catalog_revision(
         if remote.split()[0] != revision:
             raise IIBError(f'Conflicting retained catalog ref {ref}')
         return
-    _git(repo, 'push', 'origin', f'{revision}:{ref}')
+    push_git_commit(repo, revision, ref)
     confirmed_ref = _git(repo, 'ls-remote', 'origin', ref)
     if not confirmed_ref or confirmed_ref.split()[0] != revision:
         raise IIBError(f'Retained catalog ref {ref} could not be verified')

@@ -25,6 +25,7 @@ from iib.common.tracing import instrument_tracing
 from iib.exceptions import ArtifactNotFoundError, IIBError
 from iib.workers.constants import INDEX_DB_IMAGESTREAM_NAME
 from iib.workers.config import get_worker_config
+from iib.workers.tasks.git_utils import push_git_commit, run_git_read
 from iib.workers.tasks.utils import (
     get_image_digest,
     run_cmd,
@@ -191,16 +192,15 @@ def _verified_git_ref(
 
     digest = _get_index_digest(image_resolved)
     retained_ref = f'refs/tags/iib-index-{digest}'
-    remote = run_cmd(['git', '-C', git_repo_path, 'ls-remote', 'origin', retained_ref]).strip()
+    remote = run_git_read(['git', '-C', git_repo_path, 'ls-remote', 'origin', retained_ref]).strip()
     if remote:
         if remote.split()[0] != git_commit:
             raise IIBError('Legacy Git retained ref is bound to another commit')
     else:
-        run_cmd(
-            ['git', '-C', git_repo_path, 'push', 'origin', f'{git_commit}:{retained_ref}'],
-            exc_msg='Failed to retain legacy Git revision',
-        )
-    confirmed = run_cmd(['git', '-C', git_repo_path, 'ls-remote', 'origin', retained_ref]).strip()
+        push_git_commit(git_repo_path, git_commit, retained_ref)
+    confirmed = run_git_read(
+        ['git', '-C', git_repo_path, 'ls-remote', 'origin', retained_ref]
+    ).strip()
     if not confirmed or confirmed.split()[0] != git_commit:
         raise IIBError('Legacy Git retained ref could not be verified')
 

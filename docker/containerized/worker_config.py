@@ -94,6 +94,12 @@ class ContainerizedConfig(DevelopmentConfig):
         'IIB_SKOPEO_COPY_TIMEOUT',
         os.getenv('IIB_SKOPEO_TIMEOUT', DevelopmentConfig.iib_skopeo_copy_timeout),
     )
+    iib_git_retry_times: int = int(
+        os.getenv('IIB_GIT_RETRY_TIMES', str(DevelopmentConfig.iib_git_retry_times))
+    )
+    iib_git_retry_delay: int = int(
+        os.getenv('IIB_GIT_RETRY_DELAY', str(DevelopmentConfig.iib_git_retry_delay))
+    )
     iib_skopeo_retry_times: int = int(
         os.getenv('IIB_SKOPEO_RETRY_TIMES', DevelopmentConfig.iib_skopeo_retry_times)
     )

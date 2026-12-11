@@ -6,6 +6,10 @@ import os
 import pytest
 import re
 import tempfile
+import subprocess
+import socket
+import stat
+from pathlib import Path
 from unittest import mock
 
 import requests
@@ -38,6 +42,8 @@ TESTING_TOKEN_VALUE = "abcdef"
 def mock_gwc():
     with mock.patch('iib.workers.tasks.git_utils.get_worker_config') as mc:
         mc.return_value = {
+            "iib_git_retry_times": 3,
+            "iib_git_retry_delay": 0,
             "iib_index_configs_gitlab_tokens_map": {
                 PUB_GIT_REPO: f"{PUB_TOKEN_NAME}:{PUB_TOKEN_VALUE}",
                 PUB_PENDING_GIT_REPO: f"{PUB_PENDING_TOKEN_NAME}:{PUB_PENDING_TOKEN_VALUE}",
@@ -417,7 +423,7 @@ def test_revert_last_commit_aborts_without_repo_map(mock_ggt, mock_cmd) -> None:
 )
 @mock.patch("iib.workers.tasks.utils.subprocess")
 def test_clone_git_repo_wont_leak_credentials(
-    mock_subprocess, token_name, token_secret, caplog
+    mock_subprocess, token_name, token_secret, caplog, tmp_path
 ) -> None:
     # Setting the logging level via caplog.set_level is not sufficient. The flask
     # related settings from previous tests interfere with this.
@@ -439,7 +445,7 @@ def test_clone_git_repo_wont_leak_credentials(
 
     # Git clone params
     branch = "main"
-    local_repo_path = "https://local_repo"
+    local_repo_path = str(tmp_path / "repo")
     remote_url = f"https://{token_name}:{token_secret}@fake_repo"
 
     # Test
@@ -451,10 +457,11 @@ def test_clone_git_repo_wont_leak_credentials(
         local_repo_path=local_repo_path,
     )
 
+    checkout = mock_subprocess.run.call_args_list[0].args[0][-1]
     mock_subprocess.run.assert_has_calls(
         [
             mock.call(
-                ["git", "clone", "--depth", "1", "--branch", branch, remote_url, local_repo_path],
+                ["git", "clone", "--depth", "1", "--branch", branch, remote_url, checkout],
                 **default_run_cmd_args,
             ),
             mock.call(["git", "-C", local_repo_path, "log", "-n1"], **default_run_cmd_args),
@@ -469,13 +476,13 @@ def test_clone_git_repo_wont_leak_credentials(
     # Ensure the sanitized log is present
     expected_log = (
         f'Running the command "git clone --depth 1 --branch {branch} '
-        f'https://*****:*******@fake_repo {local_repo_path}"'
+        f'https://*****:*******@fake_repo {checkout}"'
     )
     assert expected_log in caplog.messages
 
 
 @mock.patch("iib.workers.tasks.utils.subprocess")
-def test_clone_git_repo_percent_encodes_credentials(mock_subprocess) -> None:
+def test_clone_git_repo_percent_encodes_credentials(mock_subprocess, tmp_path) -> None:
     mock_run_result = mock.MagicMock()
     mock_run_result.returncode = 0
     mock_run_result.stdout = ''
@@ -486,7 +493,7 @@ def test_clone_git_repo_percent_encodes_credentials(mock_subprocess) -> None:
         branch="main",
         token_name="token@name",
         token="part1@part2",
-        local_repo_path="/tmp/repo",
+        local_repo_path=str(tmp_path / "repo"),
     )
 
     clone_call = mock_subprocess.run.call_args_list[0]
@@ -498,12 +505,12 @@ def test_clone_git_repo_percent_encodes_credentials(mock_subprocess) -> None:
         "--branch",
         "main",
         "https://token%40name:part1%40part2@fake_repo",
-        "/tmp/repo",
+        mock.ANY,
     ]
 
 
 @mock.patch("iib.workers.tasks.utils.subprocess")
-def test_clone_git_repo_no_credentials(mock_subprocess, caplog) -> None:
+def test_clone_git_repo_no_credentials(mock_subprocess, caplog, tmp_path) -> None:
     # Setting the logging level via caplog.set_level is not sufficient. The flask
     # related settings from previous tests interfere with this.
     git_logger = logging.getLogger('iib.workers.tasks.utils')
@@ -524,7 +531,7 @@ def test_clone_git_repo_no_credentials(mock_subprocess, caplog) -> None:
 
     # Git clone params
     branch = "main"
-    local_repo_path = "https://local_repo"
+    local_repo_path = str(tmp_path / "repo")
     remote_url = "https://fake_repo"
     expected_url = "https://:@fake_repo"
 
@@ -537,10 +544,11 @@ def test_clone_git_repo_no_credentials(mock_subprocess, caplog) -> None:
         local_repo_path=local_repo_path,
     )
 
+    checkout = mock_subprocess.run.call_args_list[0].args[0][-1]
     mock_subprocess.run.assert_has_calls(
         [
             mock.call(
-                ["git", "clone", "--depth", "1", "--branch", branch, expected_url, local_repo_path],
+                ["git", "clone", "--depth", "1", "--branch", branch, expected_url, checkout],
                 **default_run_cmd_args,
             ),
             mock.call(["git", "-C", local_repo_path, "log", "-n1"], **default_run_cmd_args),
@@ -551,7 +559,7 @@ def test_clone_git_repo_no_credentials(mock_subprocess, caplog) -> None:
     # Ensure the sanitized log is present
     expected_log = (
         'Running the command "git clone --depth 1 --branch '
-        f'{branch} https://*****:*******@fake_repo {local_repo_path}"'
+        f'{branch} https://*****:*******@fake_repo {checkout}"'
     )
     assert expected_log in caplog.messages
 
@@ -859,12 +867,12 @@ def test_extract_gitlab_info_success(repo_url, expected_api_url, expected_projec
     assert project_path == expected_project_path
 
 
-@mock.patch('iib.workers.api_utils.requests_session.post')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.post')
 def test_create_gitlab_mr_sanitizes_credentials_in_error_response(mock_requests_post, caplog):
     secret = 'gitlab-secret-token'
     mock_response = mock.Mock()
     mock_response.ok = False
-    mock_response.status_code = 500
+    mock_response.status_code = 400
     mock_response.json.return_value = {'message': 'Internal Server Error'}
     mock_response.text = (
         f'GitLab proxy failed for https://user:{secret}@gitlab.example.com/group/project.git'
@@ -911,7 +919,7 @@ def test_extract_gitlab_info_unsupported_scheme(unsupported_url):
         git_utils._extract_gitlab_info(unsupported_url)
 
 
-@mock.patch('iib.workers.api_utils.requests_session.post')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.post')
 def test_create_gitlab_mr_success(mock_requests_post):
     """Test successful GitLab API call for creating MR."""
     # Mock successful response
@@ -942,7 +950,7 @@ def test_create_gitlab_mr_success(mock_requests_post):
     assert call_args[1]['headers']['Authorization'] == f'Bearer {PUB_TOKEN_VALUE}'
 
 
-@mock.patch('iib.workers.api_utils.requests_session.post')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.post')
 def test_create_gitlab_mr_retries_when_source_branch_cache_is_stale(mock_requests_post):
     """A missing source branch among other validation errors is retried."""
     stale_branch_response = mock.Mock()
@@ -977,7 +985,7 @@ def test_create_gitlab_mr_retries_when_source_branch_cache_is_stale(mock_request
     assert mock_requests_post.call_count == 3
 
 
-@mock.patch('iib.workers.api_utils.requests_session.post')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.post')
 def test_create_gitlab_mr_stops_after_source_branch_cache_retries(mock_requests_post):
     """A persistently missing source branch fails after the bounded retry window."""
     stale_branch_response = mock.Mock()
@@ -1000,7 +1008,7 @@ def test_create_gitlab_mr_stops_after_source_branch_cache_retries(mock_requests_
     assert stale_branch_response.text in str(exc_info.value)
 
 
-@mock.patch('iib.workers.api_utils.requests_session.put')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.put')
 def test_close_gitlab_mr_success(mock_requests_put):
     """Test successful GitLab API call for closing MR."""
     # Mock successful response
@@ -1028,7 +1036,7 @@ def test_close_gitlab_mr_success(mock_requests_put):
         {'message': None},
     ],
 )
-@mock.patch('iib.workers.api_utils.requests_session.post')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.post')
 def test_create_gitlab_mr_non_dict_error_data_uses_generic_error_path(
     mock_requests_post, response_data, caplog
 ):
@@ -1063,8 +1071,12 @@ def test_create_gitlab_mr_non_dict_error_data_uses_generic_error_path(
         (500, "Internal Server Error"),
     ],
 )
-@mock.patch('iib.workers.api_utils.requests_session.post')
-def test_create_gitlab_mr_http_errors(mock_requests_post, status_code, error_message):
+@mock.patch('iib.workers.tasks.git_utils.requests_session.post')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.get')
+@mock.patch('iib.workers.tasks.git_utils.time.sleep')
+def test_create_gitlab_mr_http_errors(
+    mock_sleep, mock_get, mock_requests_post, status_code, error_message
+):
     """Test GitLab API call for creating MR with various HTTP error responses."""
     # Mock error response
     mock_response = mock.Mock()
@@ -1074,6 +1086,7 @@ def test_create_gitlab_mr_http_errors(mock_requests_post, status_code, error_mes
     mock_response.json.side_effect = ValueError("Invalid JSON response")
     mock_requests_post.return_value = mock_response
 
+    mock_get.return_value.json.return_value = []
     with pytest.raises(IIBError, match=f"Failed to create merge request: {status_code}"):
         git_utils._create_gitlab_mr(
             repo_url=PUB_GIT_REPO,
@@ -1083,11 +1096,10 @@ def test_create_gitlab_mr_http_errors(mock_requests_post, status_code, error_mes
             request_id=456,
         )
 
-    # Verify API call was made
-    mock_requests_post.assert_called_once()
+    assert mock_requests_post.call_count == (2 if status_code == 500 else 1)
 
 
-@mock.patch('iib.workers.api_utils.requests_session.post')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.post')
 def test_create_gitlab_mr_network_errors(mock_requests_post):
     """Test GitLab API call for creating MR with network/connection errors."""
     # Mock network error - RequestException is the base class that catches all requests exceptions
@@ -1113,8 +1125,12 @@ def test_create_gitlab_mr_network_errors(mock_requests_post):
         (500, "Internal Server Error"),
     ],
 )
-@mock.patch('iib.workers.api_utils.requests_session.put')
-def test_close_gitlab_mr_http_errors(mock_requests_put, status_code, error_message):
+@mock.patch('iib.workers.tasks.git_utils.requests_session.put')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.get')
+@mock.patch('iib.workers.tasks.git_utils.time.sleep')
+def test_close_gitlab_mr_http_errors(
+    mock_sleep, mock_get, mock_requests_put, status_code, error_message
+):
     """Test GitLab API call for closing MR with various HTTP error responses."""
     # Mock error response
     mock_response = mock.Mock()
@@ -1123,6 +1139,7 @@ def test_close_gitlab_mr_http_errors(mock_requests_put, status_code, error_messa
     mock_response.text = error_message
     mock_requests_put.return_value = mock_response
 
+    mock_get.return_value.json.return_value = {'state': 'opened'}
     with pytest.raises(IIBError, match=f"Failed to close merge request: {status_code}"):
         git_utils._close_gitlab_mr(
             repo_url=PUB_GIT_REPO,
@@ -1130,11 +1147,10 @@ def test_close_gitlab_mr_http_errors(mock_requests_put, status_code, error_messa
             mr_id='123',
         )
 
-    # Verify API call was made
-    mock_requests_put.assert_called_once()
+    assert mock_requests_put.call_count == (4 if status_code == 500 else 1)
 
 
-@mock.patch('iib.workers.api_utils.requests_session.put')
+@mock.patch('iib.workers.tasks.git_utils.requests_session.put')
 def test_close_gitlab_mr_network_errors(mock_requests_put):
     """Test GitLab API call for closing MR with network/connection errors."""
     # Mock network error - RequestException is the base class that catches all requests exceptions
@@ -1181,7 +1197,8 @@ def test_delete_gitlab_branch_missing_is_idempotent(mock_requests_delete):
 
 @mock.patch('iib.workers.tasks.git_utils.time.sleep')
 @mock.patch('iib.workers.tasks.git_utils.requests_session.delete')
-def test_delete_gitlab_branch_retries_transient_failure(mock_requests_delete, mock_sleep):
+@mock.patch('iib.workers.tasks.git_utils.requests_session.get')
+def test_delete_gitlab_branch_retries_transient_failure(mock_get, mock_requests_delete, mock_sleep):
     """Transient GitLab errors are retried before giving up on branch cleanup."""
     transient_response = mock.Mock()
     transient_response.ok = False
@@ -1682,6 +1699,7 @@ def test_merge_mr_missing_mr_id(mock_get_git_token, mock_merge_gitlab_mr):
 @mock.patch('iib.workers.tasks.git_utils.get_git_token', return_value=('name', 'token'))
 @mock.patch('iib.workers.tasks.git_utils.requests_session')
 def test_revert_merged_commit(mock_session, mock_token, status):
+    mock_session.get.return_value.json.return_value = {'id': 'original-tip'}
     response = mock_session.post.return_value
     response.ok = status == 201
     response.status_code = status
@@ -1769,6 +1787,7 @@ def test_merge_gitlab_mr_retries_on_transient_failure(mock_extract, mock_session
     success_response.ok = True
     success_response.json.return_value = {'merge_commit_sha': 'abc123', 'state': 'merged'}
 
+    mock_session.get.return_value.json.return_value = {'state': 'opened'}
     mock_session.put.side_effect = [transient_response, success_response]
 
     result = git_utils._merge_gitlab_mr(PUB_GIT_REPO, PUB_TOKEN_VALUE, '123')
@@ -1776,6 +1795,39 @@ def test_merge_gitlab_mr_retries_on_transient_failure(mock_extract, mock_session
     assert result == 'abc123'
     assert mock_session.put.call_count == 2
     mock_sleep.assert_called_once()
+
+
+@pytest.mark.parametrize('completion', ['during_backoff', 'during_replay', 'never'])
+@mock.patch('iib.workers.tasks.git_utils.time.sleep')
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_merge_outcome_after_lost_response(session, sleep, completion):
+    state = {'state': 'opened'}
+
+    def complete_merge(*args):
+        state.update(state='merged', squash_commit_sha='abc123')
+
+    def send(*args, **kwargs):
+        if session.put.call_count == 1:
+            # IIB loses the response while GitLab can still finish the first PUT.
+            raise requests.ReadTimeout()
+        if completion == 'during_replay':
+            # The pre-retry GET saw an open MR. The first PUT finishes just
+            # before GitLab handles this second PUT and returns 405.
+            complete_merge()
+        return mock.Mock(ok=False, status_code=405)
+
+    if completion == 'during_backoff':
+        sleep.side_effect = complete_merge
+    session.put.side_effect = send
+    session.get.return_value.json.side_effect = state.copy
+
+    if completion == 'never':
+        with pytest.raises(IIBError, match='HTTP 405'):
+            git_utils._merge_gitlab_mr(PUB_GIT_REPO, PUB_TOKEN_VALUE, '123')
+    else:
+        assert git_utils._merge_gitlab_mr(PUB_GIT_REPO, PUB_TOKEN_VALUE, '123') == 'abc123'
+    assert session.put.call_count == (1 if completion == 'during_backoff' else 2)
+    sleep.assert_called_once_with(5)
 
 
 @mock.patch('iib.workers.tasks.git_utils.run_cmd')
@@ -1832,3 +1884,356 @@ def test_remote_branch_exists_propagates_command_failure(mock_run):
 
     with pytest.raises(IIBError, match='git ls-remote failed'):
         git_utils.remote_branch_exists('https://gitlab/x.git', 'v4.14')
+
+
+def git_result(error='', stdout=''):
+    return subprocess.CompletedProcess([], int(bool(error)), stdout, error)
+
+
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_clone_retries_dns_into_clean_directory(run, tmp_path, mock_gwc):
+    destination = tmp_path / 'repo'
+    destination.mkdir(mode=0o700)
+    sibling = tmp_path / 'sibling'
+    sibling.touch()
+    attempts = []
+
+    def clone(cmd, **kwargs):
+        if cmd[1] != 'clone':
+            return git_result()
+        checkout = Path(cmd[-1])
+        assert stat.S_IMODE(checkout.stat().st_mode) == 0o700
+        assert not list(checkout.iterdir())
+        assert all(not path.exists() for path in attempts)
+        attempts.append(checkout)
+        (checkout / 'content').write_text(str(len(attempts)))
+        return git_result('Could not resolve host: gitlab.example' if len(attempts) == 1 else '')
+
+    run.side_effect = clone
+    original_umask = os.umask(0o022)
+    try:
+        clone_git_repo(PUB_GIT_REPO, 'main', 'user', 'secret', str(destination))
+    finally:
+        os.umask(original_umask)
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o700
+    assert (destination / 'content').read_text() == '2'
+    assert len(set(attempts)) == 2
+    assert set(tmp_path.iterdir()) == {destination, sibling}
+
+
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_failed_clone_preserves_existing_directory(run, tmp_path, mock_gwc):
+    (tmp_path / 'unrelated').touch()
+    run.return_value = git_result('authentication failed')
+    with pytest.raises(IIBError, match='Error cloning'):
+        clone_git_repo(PUB_GIT_REPO, 'main', 'user', 'secret', str(tmp_path))
+    run.assert_called_once()
+    assert (tmp_path / 'unrelated').exists()
+
+
+@pytest.mark.parametrize('op', ['ls-remote', 'fetch'])
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_remote_read_replays_same_arguments(run, op, mock_gwc):
+    run.side_effect = [git_result('Connection reset by peer'), git_result(stdout='result')]
+    cmd = ['git', '-C', '/repo', op, 'origin', 'refs/heads/main']
+    assert git_utils.run_git_read(cmd) == 'result'
+    assert [call.args[0] for call in run.call_args_list] == [cmd, cmd]
+
+
+@pytest.mark.parametrize('retries', [0, 2])
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_ls_remote_exhaustion_never_reports_missing_branch(run, retries, mock_gwc):
+    mock_gwc.return_value['iib_git_retry_times'] = retries
+    run.return_value = git_result('Could not resolve host: gitlab.example')
+    with pytest.raises(IIBError, match='Error checking for remote branch'):
+        git_utils.validate_git_remote_branch(PUB_GIT_REPO, 'main')
+    assert run.call_count == retries + 1
+
+
+@pytest.mark.parametrize(
+    'op, error',
+    [
+        ('ls-remote', 'Authentication failed'),
+        ('fetch', 'cannot lock ref refs/heads/main'),
+        ('fetch', 'Internal API unreachable\npre-receive hook declined'),
+        ('push', '[rejected] main -> main (non-fast-forward)'),
+        ('push', 'error: RPC failed; HTTP 503\n! [rejected] main -> main (fetch first)'),
+        ('push', 'error: RPC failed; HTTP 403\nfatal: the remote end hung up unexpectedly'),
+        ('push', 'error: RPC failed; HTTP 501'),
+        ('push', 'error: RPC failed; HTTP 413\nfatal: the remote end hung up unexpectedly'),
+        ('push', 'fatal: The requested URL returned error: 404\nConnection reset by peer'),
+        ('push', 'pre-receive hook declined'),
+        ('push', 'HTTP Basic: Access denied'),
+        ('add', 'connection timed out'),
+    ],
+)
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_permanent_and_local_failures_do_not_retry(run, op, error, mock_gwc):
+    run.return_value = git_result(error)
+    with pytest.raises(IIBError):
+        if op == 'push':
+            git_utils.push_git_commit('/repo', 'a' * 40, 'refs/heads/main')
+        elif op == 'add':
+            git_utils.commit_and_push(1, '/repo', PUB_GIT_REPO, 'main')
+        else:
+            git_utils.run_git_read(['git', op, 'origin', 'main'])
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+@pytest.mark.parametrize(
+    'error',
+    [
+        'remote: Internal API unreachable\n[remote rejected] (pre-receive hook declined)',
+        'error: RPC failed; HTTP 500',
+        'error: RPC failed; HTTP 502',
+        'error: RPC failed; HTTP 503',
+        'error: RPC failed; HTTP 504',
+    ],
+)
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_push_checks_exact_ref_before_replaying_sha(run, accepted, error, mock_gwc):
+    sha, ref = 'a' * 40, 'refs/heads/main'
+    run.side_effect = [
+        git_result(error),
+        git_result(stdout=f'{sha}\t{ref}\n' if accepted else ''),
+        git_result(),
+    ]
+    git_utils.push_git_commit('/repo', sha, ref)
+    push = ['git', '-C', '/repo', 'push', 'origin', f'{sha}:{ref}']
+    probe = ['git', '-C', '/repo', 'ls-remote', 'origin', ref]
+    assert [call.args[0] for call in run.call_args_list] == [push, probe] + (
+        [] if accepted else [push]
+    )
+
+
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_create_mr_recovers_lost_post_response(session):
+    session.post.side_effect = requests.ReadTimeout()
+    mr = dict(
+        iid=7,
+        web_url='mr/7',
+        source_branch='feature',
+        target_branch='main',
+        source_project_id=1,
+        target_project_id=1,
+    )
+    session.get.return_value.json.return_value = [
+        {'source_branch': 'feature', 'target_branch': 'main', 'target_project_id': 1},
+        dict(mr, target_branch='other'),
+        dict(mr, source_project_id=2),
+        mr,
+    ]
+    result = git_utils._create_gitlab_mr(PUB_GIT_REPO, 'token', 'feature', 'main', 7)
+    assert result == {'mr_id': '7', 'mr_url': 'mr/7', 'source_branch': 'feature'}
+    assert session.get.call_args.kwargs['params'] == {
+        'state': 'opened',
+        'source_branch': 'feature',
+        'target_branch': 'main',
+    }
+    session.post.assert_called_once()
+
+
+@pytest.mark.parametrize('operation', ['merge', 'close', 'delete'])
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_gitlab_write_recovers_without_replay(session, operation):
+    args = (PUB_GIT_REPO, 'token', '123')
+    if operation == 'merge':
+        session.put.side_effect = requests.ReadTimeout()
+        session.get.return_value.json.return_value = {'state': 'merged', 'merge_commit_sha': 'abc'}
+        assert git_utils._merge_gitlab_mr(*args) == 'abc'
+    elif operation == 'close':
+        session.put.side_effect = requests.ReadTimeout()
+        session.get.return_value.json.return_value = {'state': 'closed'}
+        git_utils._close_gitlab_mr(*args)
+    else:
+        session.delete.side_effect = requests.ReadTimeout()
+        session.get.return_value.status_code = 404
+        git_utils._delete_gitlab_branch(*args)
+    assert session.put.call_count + session.delete.call_count + session.post.call_count == 1
+    session.get.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'entry, expected_error',
+    [
+        (
+            {'id': 'new', 'parent_ids': ['before'], 'message': 'Another commit'},
+            'GitLab API request failed: connection reset',
+        ),
+        (
+            {'id': 'before', 'parent_ids': ['old'], 'message': 'Revert\n\nThis reverts commit abc'},
+            'GitLab API request failed: connection reset',
+        ),
+        (
+            {
+                'id': 'new',
+                'parent_ids': ['other-history'],
+                'message': 'Revert\n\nThis reverts commit abc',
+            },
+            'GitLab API request failed: connection reset',
+        ),
+        (
+            {
+                'id': 'new',
+                'parent_ids': ['before'],
+                'message': 'Revert\n\nThis reverts merge request !70',
+            },
+            'GitLab API request failed: connection reset',
+        ),
+        ({}, 'expected a commit with a string message'),
+        ({'message': None}, 'expected a commit with a string message'),
+        ([], 'expected a commit with a string message'),
+    ],
+)
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_unconfirmed_revert_is_not_replayed(session, entry, expected_error):
+    session.post.side_effect = requests.ConnectionError('connection reset')
+    session.get.return_value.json.side_effect = [{'id': 'before'}, [entry]]
+    with mock.patch.object(git_utils, 'get_git_token', return_value=('user', 'token')):
+        with pytest.raises(IIBError, match=expected_error):
+            git_utils.revert_merged_commit(PUB_GIT_REPO, 'main', 'abc', mr_id='7')
+    session.post.assert_called_once()
+    assert session.get.call_count == 2
+
+
+@pytest.mark.parametrize('marker', ['This reverts commit abc.', 'This reverts merge request !7'])
+@pytest.mark.parametrize('later_commits', [0, 1, 100])
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_revert_confirmed_in_new_first_parent_history(session, marker, later_commits):
+    history = [
+        {'id': str(i), 'parent_ids': [str(i - 1)], 'message': 'Later change'}
+        for i in range(later_commits, 0, -1)
+    ]
+    history.append({'id': '0', 'parent_ids': ['before'], 'message': f'Revert "x"\n\n{marker}'})
+    session.get.return_value.json.side_effect = [{'id': 'before'}, history[:100], history[100:]]
+    session.post.side_effect = requests.ReadTimeout()
+    with mock.patch.object(git_utils, 'get_git_token', return_value=('user', 'token')):
+        git_utils.revert_merged_commit(PUB_GIT_REPO, 'main', 'abc', mr_id='7')
+    assert [call[0] for call in session.method_calls] == [
+        'get',
+        'post',
+        'get',
+        *(['get'] if later_commits == 100 else []),
+    ]
+    queries = [c.kwargs['params'] for c in session.get.call_args_list[1:]]
+    assert [q['ref_name'] for q in queries] == ['before..main'] + (
+        ['before..0'] if later_commits == 100 else []
+    )
+    assert all(q['first_parent'] == 'true' for q in queries)
+
+
+@pytest.mark.parametrize('lost_response', [True, False])
+@mock.patch('iib.workers.tasks.git_utils.get_git_token', return_value=('user', 'token'))
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_missing_checkpoint_still_allows_one_revert(session, token, lost_response):
+    session.get.side_effect = requests.ConnectionError()
+    if lost_response:
+        session.post.side_effect = requests.ReadTimeout()
+        with pytest.raises(IIBError, match='without the original branch tip'):
+            git_utils.revert_merged_commit(PUB_GIT_REPO, 'main', 'abc', mr_id='7')
+    else:
+        session.post.return_value.ok = True
+        git_utils.revert_merged_commit(PUB_GIT_REPO, 'main', 'abc', mr_id='7')
+    session.post.assert_called_once()
+    session.get.assert_called_once()
+
+
+def test_gitlab_adapter_retries_dns_for_writes():
+    from urllib3.exceptions import NameResolutionError
+
+    policy = git_utils.requests_session.get_adapter(PUB_GIT_REPO).max_retries
+    error = NameResolutionError('gitlab.example', mock.Mock(), socket.gaierror())
+    assert policy.increment(method='POST', error=error).connect == 2
+    assert not policy.is_retry('PUT', 503)
+    assert policy.is_retry('GET', 503)
+
+
+@pytest.mark.parametrize('force', [True, False])
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_push_aborts_if_remote_outcome_is_unknown(run, force, mock_gwc):
+    mock_gwc.return_value['iib_git_retry_times'] = 1
+    run.return_value = git_result('Connection timed out')
+    with pytest.raises(IIBError, match='Could not verify'):
+        git_utils.push_git_commit('/repo', 'a' * 40, 'refs/heads/main', force=force)
+    assert [c.args[0][3] for c in run.call_args_list] == ['push', 'ls-remote', 'ls-remote']
+
+
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_force_push_is_never_replayed(run, mock_gwc):
+    run.side_effect = [git_result('Connection timed out'), git_result(stdout='')]
+    with pytest.raises(IIBError):
+        git_utils.push_git_commit('/repo', 'a' * 40, 'refs/heads/main', force=True)
+    assert [c.args[0][3] for c in run.call_args_list] == ['push', 'ls-remote']
+
+
+@pytest.mark.parametrize(
+    'matches',
+    [
+        {},
+        [None],
+        [
+            dict(
+                source_branch='feature',
+                target_branch='main',
+                source_project_id=None,
+                target_project_id=None,
+                iid=7,
+                web_url='mr/7',
+            )
+        ],
+    ],
+)
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_create_mr_aborts_if_lookup_cannot_confirm_absence(session, matches):
+    session.post.side_effect = requests.ReadTimeout()
+    session.get.return_value.json.return_value = matches
+    with pytest.raises(IIBError, match='looking up existing merge requests'):
+        git_utils._create_gitlab_mr(PUB_GIT_REPO, 'token', 'feature', 'main', 7)
+    session.post.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    'missing',
+    [
+        ('source_branch',),
+        ('target_branch',),
+        ('source_project_id',),
+        ('target_project_id',),
+        ('source_project_id', 'target_project_id'),
+        ('iid',),
+        ('web_url',),
+    ],
+)
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_create_mr_aborts_on_unresolved_candidate(session, missing):
+    mr = dict(
+        source_branch='feature',
+        target_branch='main',
+        source_project_id=1,
+        target_project_id=1,
+        iid=7,
+        web_url='mr/7',
+    )
+    for key in missing:
+        del mr[key]
+    session.post.side_effect = requests.ReadTimeout()
+    session.get.return_value.json.return_value = [mr]
+    with pytest.raises(IIBError, match='Incomplete candidate'):
+        git_utils._create_gitlab_mr(PUB_GIT_REPO, 'token', 'feature', 'main', 7)
+    session.post.assert_called_once()
+    session.get.assert_called_once()
+
+
+@mock.patch('iib.workers.tasks.git_utils.requests_session')
+def test_create_mr_retries_if_all_candidates_can_be_excluded(session):
+    session.get.return_value.json.return_value = [
+        {'target_branch': 'other'},
+        {'source_project_id': 2, 'target_project_id': 1},
+    ]
+    created = mock.Mock(ok=True)
+    created.json.return_value = {'iid': 7, 'web_url': 'mr/7'}
+    session.post.side_effect = [requests.ReadTimeout(), created]
+    result = git_utils._create_gitlab_mr(PUB_GIT_REPO, 'token', 'feature', 'main', 7)
+    assert result == {'mr_id': '7', 'mr_url': 'mr/7', 'source_branch': 'feature'}
+    assert session.post.call_count == 2

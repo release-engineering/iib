@@ -158,35 +158,29 @@ def test_verified_git_ref_rejects_conflict_before_push():
     image = 'quay.io/team/index@sha256:' + 'a' * 64
     commit = 'b' * 40
     tree = 'c' * 40
-    outputs = ['commit', tree, json.dumps({'request_id': 42}), 'd' * 40 + '\trefs/tags/x']
-    with mock.patch('iib.workers.tasks.oras_utils.run_cmd', side_effect=outputs) as mock_run:
+    outputs = ['commit', tree, json.dumps({'request_id': 42})]
+    with mock.patch('iib.workers.tasks.oras_utils.run_cmd', side_effect=outputs), mock.patch(
+        'iib.workers.tasks.oras_utils.run_git_read', return_value='d' * 40 + '\trefs/tags/x'
+    ), mock.patch('iib.workers.tasks.oras_utils.push_git_commit') as push:
         with pytest.raises(IIBError, match='another commit'):
             _verified_git_ref(image, '/repo', commit, tree, 42)
-    assert not any('push' in call.args[0] for call in mock_run.call_args_list)
+    push.assert_not_called()
 
 
 def test_verified_git_ref_retains_and_confirms_missing_ref():
     image = 'quay.io/team/index@sha256:' + 'a' * 64
     commit = 'b' * 40
     tree = 'c' * 40
-    outputs = [
-        'commit',
-        tree,
-        json.dumps({'request_id': 42}),
-        '',
-        'pushed',
-        commit + '\trefs/tags/iib-index-' + 'a' * 64,
-    ]
-    with mock.patch('iib.workers.tasks.oras_utils.run_cmd', side_effect=outputs) as mock_run:
+    ref = 'refs/tags/iib-index-' + 'a' * 64
+    outputs = ['commit', tree, json.dumps({'request_id': 42})]
+    with mock.patch('iib.workers.tasks.oras_utils.run_cmd', side_effect=outputs), mock.patch(
+        'iib.workers.tasks.oras_utils.run_git_read', side_effect=['', f'{commit}\t{ref}']
+    ) as read, mock.patch('iib.workers.tasks.oras_utils.push_git_commit') as push:
         _verified_git_ref(image, '/repo', commit, tree, 42)
-    assert mock_run.call_args_list[4].args[0] == [
-        'git',
-        '-C',
-        '/repo',
-        'push',
-        'origin',
-        f'{commit}:refs/tags/iib-index-' + 'a' * 64,
-    ]
+    push.assert_called_once_with('/repo', commit, ref)
+    assert (
+        read.call_args_list == [mock.call(['git', '-C', '/repo', 'ls-remote', 'origin', ref])] * 2
+    )
 
 
 def test_publish_verified_legacy_binding_checks_original_before_sidecar(tmp_path):
