@@ -11,6 +11,16 @@ roles:
     - fix
     - retro
     - prioritize
+# CLOUDDST-33087: review only on /fs-review (not on PR open/push/label)
+# https://fullsend.sh/docs/guides/user/customizing-agents#example-review-only-on-fs-review
+agents:
+    - name: review
+      trigger: >-
+        event.transition.kind == "comment_added"
+        && has(event.entity.linked_change_proposal)
+        && has(event.transition.comment.command)
+        && event.transition.comment.command == "/fs-review"
+        && event.actor.kind == "human"
 allowed_remote_resources:
     - https://raw.githubusercontent.com/fullsend-ai/fullsend/
     - https://raw.githubusercontent.com/fullsend-ai/agents/
