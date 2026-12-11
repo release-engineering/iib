@@ -2339,3 +2339,42 @@ def test_verify_indexdb_cache_for_image(
 
     assert result == sync_result
     mock_verify_sync.assert_called_once_with(f'idb-{digest}')
+
+
+@pytest.mark.parametrize(
+    'duration, expected',
+    [
+        ('300s', 300),
+        ('+2h5m30.5s', 7530.5),
+        ('.5s', 0.5),
+        ('0', 0),
+        ('-0s', 0),
+        ('1ms', 0.001),
+        ('1us', 1e-6),
+        ('1µs', 1e-6),
+        ('1μs', 1e-6),
+        ('1ns', 1e-9),
+        ('-5s', None),
+        ('1h30', None),
+        ('300', None),
+        ('', None),
+        ('invalid', None),
+    ],
+)
+def test_skopeo_duration_seconds(duration, expected):
+    assert utils._skopeo_duration_seconds(duration) == expected
+
+
+def test_run_cmd_classifies_copy_only_when_requested(monkeypatch):
+    stderr = 'Failed, retrying in 1s ...: EOF\nwriting blob: broken pipe'
+    monkeypatch.setattr(
+        subprocess, 'run', mock.Mock(return_value=subprocess.CompletedProcess([], 1, '', stderr))
+    )
+    with pytest.raises(utils._RetryableSkopeoCopyError, match='broken pipe') as error:
+        utils.run_cmd(
+            ['skopeo', 'copy', 'source', 'dest'], on_error=utils._classify_skopeo_copy_error
+        )
+    assert error.value.native_retries == 1
+    with pytest.raises(IIBError) as error:
+        utils.run_cmd(['skopeo', 'inspect', 'copy'])
+    assert type(error.value) is IIBError
