@@ -41,6 +41,7 @@ from iib.workers.tasks.git_utils import (
     resolve_git_url,
     revert_last_commit,
     revert_merged_commit,
+    run_git_read,
 )
 from iib.workers.tasks.konflux_utils import (
     find_pipelinerun,
@@ -1469,7 +1470,7 @@ def finalize_index_image(
             raise IIBError('Missing Git catalog to verify after merge')
         # A squash merge has a new commit ID. Compare the resulting target
         # tree and producer with what Konflux built, not commit IDs.
-        run_cmd(
+        run_git_read(
             ['git', '-C', local_git_repo_path, 'fetch', '--depth', '1', 'origin', branch],
             exc_msg='Failed to fetch merged catalog',
         )
@@ -1482,7 +1483,7 @@ def finalize_index_image(
         _verify_index_image(original_image, from_index, token)
     except Exception:
         # The tag is still untouched by this request, so its Git change can be reverted.
-        revert_merged_commit(index_git_repo, branch, merge_sha)
+        revert_merged_commit(index_git_repo, branch, merge_sha, mr_id=mr_details.get('mr_id'))
         raise
     try:
         _copy_overwrite_image(candidate, from_index, token)
@@ -1497,7 +1498,9 @@ def finalize_index_image(
             current_public_image = get_resolved_image(from_index)
         if current_public_image != expected_public_image:
             if current_public_image == original_image:
-                revert_merged_commit(index_git_repo, branch, merge_sha)
+                revert_merged_commit(
+                    index_git_repo, branch, merge_sha, mr_id=mr_details.get('mr_id')
+                )
             else:
                 # Ownership of a third digest is unknown; leave Git for a later
                 # recovery instead of reverting another publisher's catalog.

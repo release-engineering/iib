@@ -56,6 +56,21 @@ def test_containerized_skopeo_settings(settings, expected):
     ) == expected
 
 
+@pytest.mark.parametrize('config_key', ['iib_git_retry_times', 'iib_git_retry_delay'])
+def test_git_retry_settings(config_key, monkeypatch):
+    for setting in ('CLUSTER_URL', 'CLUSTER_TOKEN', 'NAMESPACE'):
+        monkeypatch.setenv(f'IIB_KONFLUX_{setting}', 'test')
+    monkeypatch.setenv('IIB_ENVIRONMENT_NAME', 'test')
+    monkeypatch.setenv(config_key.upper(), '0')
+    path = Path(__file__).resolve().parents[2] / 'docker/containerized/worker_config.py'
+    config = runpy.run_path(str(path))
+    assert config[config_key] == 0
+    config.update(iib_registry='registry', iib_api_url='api', iib_index_db_artifact_registry='db')
+    config[config_key] = -1
+    with pytest.raises(ConfigError, match=f'{config_key} must be a nonnegative integer'):
+        validate_celery_config(config)
+
+
 @patch('os.path.isfile', return_value=False)
 def test_configure_celery_with_classes(mock_isfile):
     celery_app = celery.Celery()
