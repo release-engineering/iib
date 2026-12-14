@@ -2,7 +2,9 @@
 import datetime
 import json
 import os
+import subprocess
 import tempfile
+from pathlib import Path
 from textwrap import dedent
 from unittest import mock
 
@@ -10,7 +12,6 @@ import pytest
 import ruamel.yaml
 
 from iib.exceptions import IIBError
-from iib.workers.config import get_worker_config
 from iib.workers.tasks.fbc_utils import (
     is_image_fbc,
     merge_catalogs_dirs,
@@ -208,130 +209,105 @@ def test_enforce_json_config_dir_multiple_chunks_input(tmpdir):
         assert f.read() == expected_result
 
 
-@pytest.mark.parametrize('ldr_output', [['testoperator'], ['test1', 'test2'], []])
-@mock.patch('os.listdir')
-@mock.patch('iib.workers.tasks.fbc_utils.extract_directory_from_image_non_privileged')
-def test_extract_fbc_fragment(mock_extract_dir, mock_osldr, ldr_output, tmpdir):
-    test_fbc_fragment = "example.com/test/fbc_fragment:latest"
-    mock_osldr.return_value = ldr_output
-    # The function now adds -0 suffix by default when fragment_index is not provided
-    fbc_fragment_base_path = os.path.join(
-        tmpdir, f"{get_worker_config()['temp_fbc_fragment_path']}-0"
-    )
-    fbc_fragment_catalog_dir = os.path.join(
-        fbc_fragment_base_path, os.path.basename(get_worker_config()['fbc_fragment_catalog_path'])
-    )
-    os.makedirs(fbc_fragment_catalog_dir)
+@pytest.mark.parametrize('packages', [['first'], ['first', 'second'], []])
+@mock.patch('iib.workers.tasks.fbc_utils.time.sleep')
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_extract_fbc_fragment(mock_run, sleep, packages, tmp_path):
+    def extract(cmd, **kwargs):
+        catalog = Path(cmd[4].split(':', 1)[1])
+        for package in packages:
+            (catalog / package).mkdir()
+        return subprocess.CompletedProcess(cmd, 0, '', '')
 
-    if not ldr_output:
-        with pytest.raises(IIBError):
-            extract_fbc_fragment(tmpdir, test_fbc_fragment)
+    mock_run.side_effect = extract
+    if packages:
+        for index in (0, 2):
+            path, operators = extract_fbc_fragment(str(tmp_path), 'registry/fragment', index)
+            assert Path(path) == tmp_path / f'fbc-fragment-{index}' / 'configs'
+            assert sorted(operators) == packages
+        assert mock_run.call_count == 2
     else:
-        result_path, result_operators = extract_fbc_fragment(tmpdir, test_fbc_fragment)
-        assert result_path == fbc_fragment_catalog_dir
-        assert result_operators == ldr_output
-        mock_extract_dir.assert_called_once_with(
-            image=test_fbc_fragment,
-            src_path=get_worker_config()['fbc_fragment_catalog_path'],
-            dest_path=fbc_fragment_base_path,
-        )
-        mock_osldr.assert_called_once_with(fbc_fragment_catalog_dir)
+        with pytest.raises(IIBError, match='No operator packages'):
+            extract_fbc_fragment(str(tmp_path), 'registry/fragment')
+        mock_run.assert_called_once()
+    sleep.assert_not_called()
 
 
-@pytest.mark.parametrize('ldr_output', [['testoperator'], ['test1', 'test2']])
-@mock.patch('os.listdir')
-@mock.patch('iib.workers.tasks.fbc_utils.extract_directory_from_image_non_privileged')
-def test_extract_fbc_fragment_with_index(mock_extract_dir, mock_osldr, ldr_output, tmpdir):
-    """Test extract_fbc_fragment with non-zero fragment_index values."""
-    test_fbc_fragment = "example.com/test/fbc_fragment:latest"
-    mock_osldr.return_value = ldr_output
-
-    # Test with fragment_index = 2
-    fragment_index = 2
-    fbc_fragment_base_path = os.path.join(
-        tmpdir, f"{get_worker_config()['temp_fbc_fragment_path']}-{fragment_index}"
-    )
-    fbc_fragment_catalog_dir = os.path.join(
-        fbc_fragment_base_path, os.path.basename(get_worker_config()['fbc_fragment_catalog_path'])
-    )
-    os.makedirs(fbc_fragment_catalog_dir)
-
-    result_path, result_operators = extract_fbc_fragment(
-        tmpdir, test_fbc_fragment, fragment_index=fragment_index
-    )
-
-    # Verify the path includes the correct index and catalog directory
-    assert result_path == fbc_fragment_catalog_dir
-    assert result_path.endswith(f"fbc-fragment-{fragment_index}/configs")
-    assert result_operators == ldr_output
-
-    # Verify the function was called with the correct path
-    mock_extract_dir.assert_called_once_with(
-        image=test_fbc_fragment,
-        src_path=get_worker_config()['fbc_fragment_catalog_path'],
-        dest_path=fbc_fragment_base_path,
-    )
-    mock_osldr.assert_called_once_with(fbc_fragment_catalog_dir)
-
-
-@mock.patch('os.listdir')
-@mock.patch('iib.workers.tasks.fbc_utils.extract_directory_from_image_non_privileged')
-def test_extract_fbc_fragment_isolation(mock_extract_dir, mock_osldr, tmpdir):
-    """Test that multiple fragments with different indices create isolated directories."""
-    test_fbc_fragment1 = "example.com/test/fbc_fragment1:latest"
-    test_fbc_fragment2 = "example.com/test/fbc_fragment2:latest"
-
-    # Mock different outputs for each fragment
-    mock_osldr.side_effect = [['operator1'], ['operator2']]
-
-    fbc_fragment_base_path_0 = os.path.join(
-        tmpdir, f"{get_worker_config()['temp_fbc_fragment_path']}-0"
-    )
-    fbc_fragment_base_path_1 = os.path.join(
-        tmpdir, f"{get_worker_config()['temp_fbc_fragment_path']}-1"
-    )
-    os.makedirs(
-        os.path.join(
-            fbc_fragment_base_path_0,
-            os.path.basename(get_worker_config()['fbc_fragment_catalog_path']),
-        )
-    )
-    os.makedirs(
-        os.path.join(
-            fbc_fragment_base_path_1,
-            os.path.basename(get_worker_config()['fbc_fragment_catalog_path']),
-        )
-    )
-
-    # Extract first fragment with index 0
-    path1, operators1 = extract_fbc_fragment(tmpdir, test_fbc_fragment1, fragment_index=0)
-
-    # Extract second fragment with index 1
-    path2, operators2 = extract_fbc_fragment(tmpdir, test_fbc_fragment2, fragment_index=1)
-
-    # Verify paths are different and include correct indices
-    assert path1 != path2
-    assert path1.endswith("fbc-fragment-0/configs")
-    assert path2.endswith("fbc-fragment-1/configs")
-
-    # Verify operators are different (no cross-contamination)
-    assert operators1 == ['operator1']
-    assert operators2 == ['operator2']
-    assert operators1 != operators2
-
-    expected_calls = [
-        mock.call(
-            image=test_fbc_fragment1,
-            src_path=get_worker_config()['fbc_fragment_catalog_path'],
-            dest_path=fbc_fragment_base_path_0,
+@pytest.mark.parametrize(
+    'diagnostics, delays, succeeds',
+    [
+        (['error: unexpected EOF'], [5], True),
+        (['EOF', 'error: reading blob: connection reset by peer'], [5, 10], True),
+        (['error: context deadline exceeded'] * 3, [5, 10], False),
+        (
+            ['error: context deadline exceeded (Client.Timeout exceeded while awaiting headers)'],
+            [5],
+            True,
         ),
-        mock.call(
-            image=test_fbc_fragment2,
-            src_path=get_worker_config()['fbc_fragment_catalog_path'],
-            dest_path=fbc_fragment_base_path_1,
-        ),
-    ]
-    mock_extract_dir.assert_has_calls(expected_calls, any_order=True)
+        (['warning: EOF\nerror: unauthorized'], [], False),
+        (['error: manifest unknown'], [], False),
+        (['error: path /configs/EOF not found'], [], False),
+    ],
+)
+@mock.patch('iib.workers.tasks.fbc_utils.time.sleep')
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+@mock.patch('iib.workers.tasks.fbc_utils.log')
+def test_extract_fbc_fragment_retry(log, mock_run, sleep, diagnostics, delays, succeeds, tmp_path):
+    targets = []
+    final = tmp_path / 'fbc-fragment-0' / 'configs'
+
+    def extract(cmd, check, **kwargs):
+        assert check
+        assert not final.exists()
+        assert all(not path.parent.exists() for path in targets)
+        target = Path(cmd[4].split(':', 1)[1])
+        assert target not in targets
+        assert list(target.iterdir()) == []
+        targets.append(target)
+        if len(targets) <= len(diagnostics):
+            (target / 'partial').write_text('incomplete')
+            stderr = diagnostics[len(targets) - 1].replace(
+                'error: ', 'error: https://robot:secret@registry/: '
+            )
+            raise subprocess.CalledProcessError(1, cmd, stderr=stderr)
+        (target / 'operator').mkdir()
+        return subprocess.CompletedProcess(cmd, 0, '', '')
+
+    mock_run.side_effect = extract
+    if succeeds:
+        assert extract_fbc_fragment(str(tmp_path), 'registry/fragment') == (
+            str(final),
+            ['operator'],
+        )
+        assert list(tmp_path.iterdir()) == [final.parent]
+    else:
+        with pytest.raises(IIBError, match='Failed to extract /configs from registry/fragment'):
+            extract_fbc_fragment(str(tmp_path), 'registry/fragment')
+        assert list(tmp_path.iterdir()) == []
+    assert mock_run.call_count == len(delays) + 1
+    assert sleep.call_args_list == [mock.call(delay) for delay in delays]
+    assert log.warning.call_count == len(delays)
+    for attempt, delay in enumerate(delays, start=1):
+        _, logged_attempt, reason, logged_delay = log.warning.call_args_list[attempt - 1].args
+        assert (logged_attempt, logged_delay) == (attempt, delay)
+        assert reason in diagnostics[attempt - 1]
+    if succeeds:
+        log.error.assert_not_called()
+    else:
+        log.error.assert_called_once()
+        _, logged_attempt, reason = log.error.call_args.args
+        assert logged_attempt == len(diagnostics)
+        assert diagnostics[-1].rsplit(': ', 1)[-1] in reason
+        assert 'secret' not in reason
+
+
+@mock.patch('iib.workers.tasks.utils.subprocess.run')
+def test_extract_directory_default_oc_failure(mock_run, tmp_path):
+    cmd = ['oc', 'image', 'extract']
+    mock_run.return_value = subprocess.CompletedProcess(cmd, 1, '', 'error: unexpected EOF')
+    with pytest.raises(IIBError, match='Failed to extract /configs from registry/catalog'):
+        extract_directory_from_image_non_privileged('registry/catalog', '/configs', str(tmp_path))
+    mock_run.assert_called_once()
 
 
 def test_extract_directory_from_image_non_privileged_rejects_relative_src(tmp_path):

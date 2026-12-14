@@ -3,7 +3,11 @@
 import contextlib
 import os
 import logging
+import re
 import shutil
+import subprocess
+import tempfile
+import time
 import json
 from datetime import datetime
 from pathlib import Path
@@ -102,7 +106,9 @@ def merge_catalogs_dirs(src_config: str, dest_config: str):
     opm_validate(conf_dir)
 
 
-def extract_directory_from_image_non_privileged(image: str, src_path: str, dest_path: str) -> None:
+def extract_directory_from_image_non_privileged(
+    image: str, src_path: str, dest_path: str, *, capture_oc_error: bool = False
+) -> None:
     """
     Extract a directory from an image using 'oc image extract'.
 
@@ -118,7 +124,8 @@ def extract_directory_from_image_non_privileged(image: str, src_path: str, dest_
         ('resolve(strict=False)'; logged when the result differs from the input).
     :param str dest_path: directory path on the host to extract the contents to.
         If the directory does not exist, it will be created.
-    :raises IIBError: if paths are invalid, 'dest_path' is missing, or 'oc' fails
+    :param capture_oc_error: propagate CalledProcessError with oc's stderr on command failure.
+    :raises IIBError: if paths are invalid or 'oc' fails with default error handling.
     """
     from iib.workers.tasks.utils import run_cmd
 
@@ -176,7 +183,11 @@ def extract_directory_from_image_non_privileged(image: str, src_path: str, dest_
         target_abs,
         str(dest),
     )
-    run_cmd(cmd, exc_msg=f'Failed to extract {normalized} from {image}')
+    run_cmd(
+        cmd,
+        params={'check': True} if capture_oc_error else None,
+        exc_msg=f'Failed to extract {normalized} from {image}',
+    )
 
 
 def extract_fbc_fragment(
@@ -192,6 +203,8 @@ def extract_fbc_fragment(
     :return: fbc_fragment path, fbc_operator_packages.
     :rtype: tuple
     """
+    from iib.workers.tasks.utils import sanitize_log_text
+
     log.info("Extracting the fbc_fragment's catalog from  %s", fbc_fragment)
     # store the fbc_fragment at /tmp/iib-**/fbc-fragment-{index} to prevent
     # cross-contamination
@@ -199,18 +212,44 @@ def extract_fbc_fragment(
     fbc_fragment_base_path = os.path.join(
         temp_dir, f"{conf['temp_fbc_fragment_path']}-{fragment_index}"
     )
-    # Copy fbc_fragment's catalog to /tmp/iib-**/fbc-fragment-{index}
-    extract_directory_from_image_non_privileged(
-        image=fbc_fragment,
-        src_path=conf['fbc_fragment_catalog_path'],
-        dest_path=fbc_fragment_base_path,
-    )
+    src_path = conf['fbc_fragment_catalog_path']
+    for attempt, delay in enumerate((5, 10, 0), start=1):
+        try:
+            with tempfile.TemporaryDirectory(dir=temp_dir) as staging:
+                extract_directory_from_image_non_privileged(
+                    image=fbc_fragment, src_path=src_path, dest_path=staging, capture_oc_error=True
+                )
+                os.rename(staging, fbc_fragment_base_path)
+            break
+        except subprocess.CalledProcessError as exc:
+            # Earlier lines may describe a different failure that oc already recovered from.
+            detail = (exc.stderr or '').strip().rsplit('\n', 1)[-1]
+            transient = re.search(
+                r'(?:^|: )((?:unexpected )?EOF|connection reset by peer'
+                r'|context deadline exceeded)(?: \(Client\.Timeout exceeded[^)]*\))?$',
+                detail,
+                re.IGNORECASE,
+            )
+            reason = transient[1] if transient else sanitize_log_text(detail) or 'no oc diagnostic'
+            if transient and delay:
+                log.warning(
+                    'FBC fragment extraction attempt %d failed (%s). Retrying in %d seconds.',
+                    attempt,
+                    reason,
+                    delay,
+                )
+                time.sleep(delay)
+            else:
+                log.error('FBC fragment extraction attempt %d failed (%s).', attempt, reason)
+                raise IIBError(
+                    sanitize_log_text(f'Failed to extract {src_path} from {fbc_fragment}')
+                ) from None
 
     # extract_directory_from_image_non_privileged creates dest_path/<basename(src_path)>/,
     # e.g. /tmp/iib-**/fbc-fragment-0/configs/example-operator. Match get_catalog_dir().
     fbc_fragment_catalog_dir = os.path.join(
         fbc_fragment_base_path,
-        os.path.basename(conf['fbc_fragment_catalog_path'].rstrip('/')),
+        os.path.basename(src_path.rstrip('/')),
     )
     if not os.path.isdir(fbc_fragment_catalog_dir):
         raise IIBError(
