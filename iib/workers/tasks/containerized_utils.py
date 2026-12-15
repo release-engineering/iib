@@ -9,8 +9,10 @@ import posixpath
 import queue
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -1303,7 +1305,49 @@ def replicate_image_to_tagged_destinations(
     return output_pull_specs
 
 
-def _copy_overwrite_image(candidate: str, destination: str, token: Optional[str]) -> None:
+def _get_publication_digest(
+    destination: str, authfile: Optional[str], deadline: Optional[float]
+) -> str:
+    """Read the destination digest with the overwrite credentials and remaining copy budget."""
+
+    def remaining() -> Optional[float]:
+        if deadline is None:
+            return None
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise IIBError(f'Copy timeout exceeded while checking {destination}')
+        return seconds
+
+    inspect_args = ['--authfile', authfile] if authfile else []
+    # Inspect the top-level manifest without selecting a worker architecture.
+    # Let Skopeo compute its digest, including schema 1 signature handling.
+    with tempfile.NamedTemporaryFile() as manifest:
+        try:
+            run_cmd(
+                [
+                    'skopeo',
+                    '--command-timeout',
+                    get_worker_config().iib_skopeo_timeout,
+                    'inspect',
+                    '--raw',
+                    *inspect_args,
+                    f'docker://{destination}',
+                ],
+                params={'stdout': manifest, 'timeout': remaining()},
+                exc_msg=f'Failed to check {destination} before retrying publication',
+            )
+            return run_cmd(
+                ['skopeo', 'manifest-digest', manifest.name],
+                params={'timeout': remaining()},
+                exc_msg=f'Failed to compute the digest for {destination}',
+            ).strip()
+        except subprocess.TimeoutExpired:
+            raise IIBError(f'Copy timeout exceeded while checking {destination}') from None
+
+
+def _copy_overwrite_image(
+    candidate: str, destination: str, token: Optional[str], original_image: str
+) -> None:
     """
     Publish the pinned index image and preserve its manifest digests.
 
@@ -1311,6 +1355,7 @@ def _copy_overwrite_image(candidate: str, destination: str, token: Optional[str]
     Use the overwrite token only for the destination so the staged image can
     still be read with the worker's registry credentials.
 
+    :param str original_image: Digest-pinned destination recorded before the build
     :param str candidate: Digest-pinned pull specification of the staged index image
     :param str destination: Pull specification of the index tag to overwrite
     :param Optional[str] token: Destination registry credentials in ``user:password`` format
@@ -1326,9 +1371,21 @@ def _copy_overwrite_image(candidate: str, destination: str, token: Optional[str]
             json.dump({'auths': {registry: {'auth': auth}}}, authfile)
             authfile.flush()
             args.extend(['--dest-authfile', authfile.name])
+
+        def retry_needed(deadline: Optional[float]) -> bool:
+            digest = _get_publication_digest(
+                destination, authfile.name if authfile else None, deadline
+            )
+            if digest == candidate.split('@', 1)[1]:
+                return False
+            if digest != original_image.split('@', 1)[1]:
+                raise IIBError(f'Tag {destination} moved to {digest} during publication')
+            return True
+
         run_skopeo_copy(
             [*args, f'docker://{candidate}', f'docker://{destination}'],
             exc_msg=f'Failed to publish {candidate} to {destination}',
+            retry_needed=retry_needed,
         )
 
 
@@ -1485,7 +1542,7 @@ def finalize_index_image(
         revert_merged_commit(index_git_repo, branch, merge_sha)
         raise
     try:
-        _copy_overwrite_image(candidate, from_index, token)
+        _copy_overwrite_image(candidate, from_index, token, original_image)
     except Exception:
         # A copy can report failure after the registry accepts the manifest.
         # If the tag now resolves to D, finish recording success; if it still

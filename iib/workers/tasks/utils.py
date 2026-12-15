@@ -1026,7 +1026,12 @@ class _RetryableSkopeoCopyError(IIBError):
 
 
 def _skopeo_duration_seconds(duration: str) -> Optional[float]:
-    """Convert a nonnegative Go duration to seconds for retry accounting."""
+    """Convert a Skopeo timeout to seconds for retry accounting.
+
+    :param str duration: Timeout in Go duration syntax.
+    :return: Seconds, zero for unlimited time, or None for negative or invalid input.
+    :rtype: Optional[float]
+    """
     units = {'h': 3600, 'm': 60, 's': 1, 'ms': 1e-3, 'us': 1e-6, 'µs': 1e-6, 'μs': 1e-6, 'ns': 1e-9}
     # Skopeo accepts compound durations such as 2m30.5s. Normalize to seconds
     # because time.monotonic() and the fallback delay both use seconds.
@@ -1044,7 +1049,12 @@ def _skopeo_duration_seconds(duration: str) -> Optional[float]:
     return None if negative and seconds else seconds
 
 
-def run_skopeo_copy(args: List[str], *, exc_msg: str) -> None:
+def run_skopeo_copy(
+    args: List[str],
+    *,
+    exc_msg: str,
+    retry_needed: Optional[Callable[[Optional[float]], bool]] = None,
+) -> None:
     """Run a copy with shared time and attempt limits across native and IIB retries.
 
     The first attempt can use the full configured copy timeout if it keeps
@@ -1055,6 +1065,9 @@ def run_skopeo_copy(args: List[str], *, exc_msg: str) -> None:
 
     :param list args: Copy flags and the source and destination pull specifications.
     :param str exc_msg: Message to report if the copy fails.
+    :param retry_needed: For a mutable destination, check after backoff whether a write is
+        still needed. Receives the monotonic deadline or None for unlimited time.
+        Raise on a conflict. Supplying this check disables native retries.
     :raises IIBError: If the copy fails and the fallback is unavailable or also fails.
     """
     conf = get_worker_config()
@@ -1067,6 +1080,7 @@ def run_skopeo_copy(args: List[str], *, exc_msg: str) -> None:
     # Reading the trust policy can block before Skopeo starts its own timeout.
     process_timeout = timeout_seconds or None
     deadline = time.monotonic() + timeout_seconds if timeout_seconds else None
+    delay = conf['iib_retry_multiplier']
     while True:
         cmd = [
             'skopeo',
@@ -1074,13 +1088,18 @@ def run_skopeo_copy(args: List[str], *, exc_msg: str) -> None:
             command_timeout,
             'copy',
             '--retry-times',
-            str(retries_left),
+            str(0 if retry_needed else retries_left),
             '--retry-delay',
             conf['iib_skopeo_retry_delay'],
             *args,
         ]
         try:
-            run_cmd(cmd, params={'timeout': process_timeout}, exc_msg=exc_msg)
+            run_cmd(
+                cmd,
+                params={'timeout': process_timeout},
+                exc_msg=exc_msg,
+                on_error=_classify_skopeo_copy_error,
+            )
             return
         except subprocess.TimeoutExpired:
             message = f'{sanitize_log_text(exc_msg)}: copy timeout of {timeout} exceeded'
@@ -1093,7 +1112,6 @@ def run_skopeo_copy(args: List[str], *, exc_msg: str) -> None:
                 raise
             retries_left -= 1
 
-            delay = conf['iib_retry_multiplier']
             # If backoff would use up the time left, propagate the copy error.
             if deadline is not None and deadline - time.monotonic() <= delay:
                 raise
@@ -1104,6 +1122,10 @@ def run_skopeo_copy(args: List[str], *, exc_msg: str) -> None:
                 retries_left,
             )
             time.sleep(delay)
+            delay *= 2
+            if retry_needed:
+                if not retry_needed(deadline):
+                    return
             if deadline is None:
                 # Keep Skopeo's unlimited timeout for every remaining attempt.
                 continue
@@ -1247,11 +1269,40 @@ def _sanitize_cmd_log(cmd: List[str]) -> List[str]:
     return [sanitize_log_text(arg) for arg in cmd]
 
 
+def _classify_skopeo_copy_error(stderr: str, exc_msg: str) -> None:
+    """Raise a retryable copy error if the final Skopeo diagnostic is transient."""
+    # Use only the final error to decide whether to retry. Earlier
+    # stderr lines can include transient errors that Skopeo handled.
+    last_line = stderr.rstrip().rsplit('\n', 1)[-1]
+    detail = None
+    if re.search(
+        r'checking whether a blob .*: (?:StatusCode: 408,|received unexpected HTTP status: 408\b)',
+        last_line,
+    ):
+        detail = 'HTTP 408 during destination blob check'
+    else:
+        match = re.search(
+            r'(?:^|: )((?:unexpected )?EOF|context deadline exceeded'
+            r'|use of closed network connection|connection reset by peer'
+            r'|broken pipe)(?: \([^\n]*\))?"?$',
+            last_line,
+        )
+        if match:
+            detail = match[1]
+    if detail:
+        # Skopeo emits one warning for each native retry. Those retries
+        # must count even when its final error needs an IIB fallback.
+        native_retries = stderr.count('Failed, retrying in ')
+        raise _RetryableSkopeoCopyError(f'{exc_msg}: {detail}', native_retries)
+
+
 def run_cmd(
     cmd: List[str],
     params: Optional[Dict[str, Any]] = None,
     exc_msg: Optional[str] = None,
     strict: bool = True,
+    *,
+    on_error: Optional[Callable[[str, str], None]] = None,
 ) -> str:
     """
     Run the given command with the provided parameters.
@@ -1260,6 +1311,7 @@ def run_cmd(
     :param dict params: keyword parameters for command execution
     :param str exc_msg: an optional exception message when the command fails
     :param bool strict: when true function will throw exception when problem occurs
+    :param on_error: Optional classifier for stderr that can raise a command-specific error.
     :return: the command output
     :rtype: str
     :raises IIBError: if the command fails
@@ -1283,6 +1335,8 @@ def run_cmd(
             ' '.join(_sanitize_cmd_log(cmd)),
             sanitize_log_text(response.stderr),
         )
+        if on_error:
+            on_error(response.stderr, exc_msg)
         regex: str
         match: Optional[re.Match]
         if Path(cmd[0]).stem.startswith('opm'):
@@ -1307,27 +1361,6 @@ def run_cmd(
                 if match:
                     error_detail = sanitize_log_text(": ".join(match.groups()).strip())
                     raise ExternalServiceError(f'{exc_msg}: {error_detail}')
-        elif cmd[0] == 'skopeo' and cmd[3:4] == ['copy']:
-            # Use only the final error to decide whether to retry. Earlier
-            # stderr lines can include transient errors that Skopeo handled.
-            last_line = response.stderr.rstrip().rsplit('\n', 1)[-1]
-            detail = None
-            if re.search(r'checking whether a blob .*: StatusCode: 408,', last_line):
-                detail = 'HTTP 408 during destination blob check'
-            else:
-                match = re.search(
-                    r'(?:^|: )((?:unexpected )?EOF|context deadline exceeded'
-                    r'|use of closed network connection|connection reset by peer'
-                    r'|broken pipe)(?: \([^\n]*\))?"?$',
-                    last_line,
-                )
-                if match:
-                    detail = match[1]
-            if detail:
-                # Skopeo emits one warning for each native retry. Those retries
-                # must count even when its final error needs an IIB fallback.
-                native_retries = response.stderr.count('Failed, retrying in ')
-                raise _RetryableSkopeoCopyError(f'{exc_msg}: {detail}', native_retries)
         elif cmd[:2] == ['oras', 'pull']:
             if _regex_reverse_search(_ORAS_MANIFEST_NOT_FOUND_REGEX, response):
                 raise ArtifactNotFoundError(exc_msg)

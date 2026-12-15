@@ -543,11 +543,12 @@ The custom configuration options for the Celery workers are listed below:
 * `iib_skopeo_retry_times` - the total number of retries after the initial `skopeo copy` attempt,
   shared between native Skopeo retries and IIB retries. Defaults to `4` (up to five attempts
   per copy operation). Set it to `0` to disable both kinds of retries.
-* `iib_skopeo_retry_delay` - the fixed delay between `skopeo copy` retries, as a duration
-  such as `5s` or `1m`. Defaults to `0s`, which lets skopeo use exponential backoff.
-* If Skopeo exits with a transient transport error such as `EOF`, an early
-  `context deadline exceeded`, or HTTP 408 during a destination blob check, IIB can retry the
-  copy after waiting `iib_retry_multiplier` seconds, provided both budgets allow another attempt.
+  IIB can retry a final transient transport error (for example, `EOF` or HTTP 408 during
+  a destination blob check). Its backoff starts at `iib_retry_multiplier` seconds and doubles
+  after each fallback. For public tag overwrites, IIB handles all retries and checks the digest
+  after backoff. It retries only while the tag still points to the original digest.
+* `iib_skopeo_retry_delay` - the delay between native Skopeo retries, as a Go duration
+  string such as `5s` or `1m`. Defaults to `0s`, which lets Skopeo use exponential backoff.
 * `iib_total_attempts` - the total number of attempts to make at trying a function relating to the
   container registry before erroring out. This defaults to `5`. It's also used as the max number of attempts to buildah when receiving HTTP 50X errors.
 * `iib_retry_delay` - the delay in seconds between retry attempts. It's just used for buildah when receiving HTTP 50X errors. This defaults to `5`.
