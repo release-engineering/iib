@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import logging
 import os.path
 import pytest
 import textwrap
@@ -620,6 +621,34 @@ def test_opm_create_empty_fbc(
         mock_orr.assert_called_once_with(
             index_db_path=index_db_file, operators=operators, base_dir=tmpdir
         )
+
+
+@mock.patch('iib.workers.tasks.opm_operations.create_dockerfile')
+@mock.patch('iib.workers.tasks.opm_operations.opm_migrate')
+@mock.patch('iib.workers.tasks.opm_operations._opm_registry_rm')
+@mock.patch('iib.workers.tasks.opm_operations.get_hidden_index_database')
+@mock.patch('iib.workers.tasks.opm_operations.is_image_fbc')
+@mock.patch('iib.workers.tasks.opm_operations.set_request_state')
+def test_opm_create_empty_fbc_permissive(
+    mock_srs, mock_iif, mock_ghid, mock_orr, mock_om, mock_ogd, tmpdir, caplog
+):
+    operators = ['abc-operator']
+    from_index = 'some-fbc-index:latest'
+    hidden_index_db_file = os.path.join(tmpdir, 'hidden/index.db')
+    mock_iif.return_value = True
+    mock_ghid.return_value = hidden_index_db_file
+    mock_om.return_value = (os.path.join(tmpdir, 'catalogs'), os.path.join(tmpdir, 'cache'))
+    mock_orr.side_effect = [IIBError('Error deleting packages from database'), None]
+
+    with caplog.at_level(logging.INFO):
+        opm_operations.opm_create_empty_fbc(
+            3, tmpdir, from_index, from_index, 'some:image', operators
+        )
+
+    assert mock_orr.call_args_list[-1] == mock.call(
+        index_db_path=hidden_index_db_file, operators=operators, base_dir=tmpdir, permissive=True
+    )
+    assert f'Enable permissive mode for opm registry rm on {from_index}' in caplog.messages
 
 
 @pytest.mark.parametrize("from_index", (None, "image:latest"))
