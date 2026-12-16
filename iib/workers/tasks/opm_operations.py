@@ -997,7 +997,7 @@ def opm_create_empty_fbc(
         _opm_registry_rm(index_db_path=index_db_path, operators=operators, base_dir=temp_dir)
     except IIBError as e:
         if 'Error deleting packages from database' in str(e):
-            log.info('Enable permissive mode for opm registry rm', from_index)
+            log.info('Enable permissive mode for opm registry rm on %s', from_index)
             _opm_registry_rm(
                 index_db_path=index_db_path, operators=operators, base_dir=temp_dir, permissive=True
             )
