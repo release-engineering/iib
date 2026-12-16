@@ -35,6 +35,8 @@ class Config(object):
     task_publish_retry_policy: Dict[str, Optional[int]] = {'max_retries': 10}
     iib_aws_s3_bucket_name: Optional[str] = None
     iib_api_timeout: int = 120
+    iib_git_retry_times: int = 3
+    iib_git_retry_delay: int = 2
     iib_gitlab_api_timeout: int = 30
     iib_docker_config_template: str = os.path.join(
         os.path.expanduser('~'), '.docker', 'config.json.template'
@@ -411,6 +413,11 @@ def validate_celery_config(conf: app.utils.Settings, **kwargs) -> None:
     oras_pull_attempts = conf.get('iib_oras_pull_attempts')
     if type(oras_pull_attempts) is not int or oras_pull_attempts < 1:
         raise ConfigError('iib_oras_pull_attempts must be a positive integer')
+
+    for key in ('iib_git_retry_times', 'iib_git_retry_delay'):
+        value = conf.get(key, getattr(Config, key))
+        if type(value) is not int or value < 0:
+            raise ConfigError(f'{key} must be a nonnegative integer')
 
     if not isinstance(conf['iib_required_labels'], dict):
         raise ConfigError('iib_required_labels must be a dictionary')

@@ -44,7 +44,7 @@ def _mock_published_catalog():
             containerized_utils, 'find_existing_index_db_artifact', return_value=None
         ),
         mock.patch.object(containerized_utils, 'index_db_sha256', return_value='d' * 64),
-        mock.patch.object(containerized_utils, 'run_cmd'),
+        mock.patch.object(containerized_utils, 'run_git_read'),
         mock.patch.object(containerized_utils, 'verify_existing_index_db_artifact'),
     ):
         yield

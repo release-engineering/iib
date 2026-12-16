@@ -52,3 +52,7 @@ class ExternalServiceError(BaseException):
 
 class FinalStateOverwriteError(BaseException):
     """Unable to update state if current state is "complete" or "failed"."""
+
+
+class TransientGitError(IIBError):
+    """A network Git command failed with a retryable transport error."""

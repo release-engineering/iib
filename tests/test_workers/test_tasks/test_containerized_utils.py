@@ -826,7 +826,7 @@ def test_finalize_overwrite(monkeypatch, failure, current, expected):
     monkeypatch.setattr(cu, 'catalog_producer', lambda *args: '17')
     retain = mock.Mock()
     monkeypatch.setattr(cu, 'retain_catalog_revision', retain)
-    monkeypatch.setattr(cu, 'run_cmd', mock.Mock())
+    monkeypatch.setattr(cu, 'run_git_read', mock.Mock())
     monkeypatch.setattr(cu, 'read_published_index_db_artifact', mock.Mock())
     monkeypatch.setattr(cu, 'verify_existing_index_db_artifact', mock.Mock())
     with pytest.raises(IIBError, match=failure) if failure and current != 'new' else nullcontext():
@@ -853,7 +853,7 @@ def test_finalize_overwrite(monkeypatch, failure, current, expected):
     if copy.called:
         copy.assert_called_once_with(source, target + ':v1', 'user:token')
     if revert.called:
-        revert.assert_called_once_with('git-url', 'v1', 'merged-sha')
+        revert.assert_called_once_with('git-url', 'v1', 'merged-sha', mr_id='17')
     if metadata.called:
         payload = metadata.call_args.args[1]
         assert payload['index_image_resolved'] == target + '@sha256:new'
