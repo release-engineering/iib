@@ -240,6 +240,38 @@ def _serialize_datetime(obj: datetime) -> str:
     raise TypeError(f"Type {type(obj)} is not serializable.")
 
 
+def validate_yaml_config_dir(config_dir: str) -> None:
+    """
+    Fail if any ``.yaml`` or ``.yml`` file under config_dir cannot be fully parsed.
+
+    Files are left unchanged. ``.json`` files are not read. This matches the parse
+    ``enforce_json_config_dir`` does later, without converting YAML to JSON.
+
+    :param str config_dir: directory to walk recursively.
+    :raises IIBError: if a YAML file is empty or ruamel cannot consume it.
+    """
+    log.info("Validating YAML content under %s", config_dir)
+    for dirpath, _, filenames in os.walk(config_dir):
+        for file in filenames:
+            in_file = os.path.join(dirpath, file)
+            if not (in_file.lower().endswith(".yaml") or in_file.lower().endswith(".yml")):
+                continue
+            if os.path.getsize(in_file) == 0:
+                raise IIBError(f"Empty YAML file found: {in_file}")
+
+            found_document = False
+            try:
+                with open(in_file, 'r') as yaml_in:
+                    for chunk in yaml.load_all(yaml_in):
+                        if chunk is None:
+                            continue
+                        found_document = True
+            except ruamel.yaml.YAMLError as e:
+                raise IIBError(f"Failed to parse YAML content in {in_file}: {e}") from e
+            if not found_document:
+                raise IIBError(f"Empty YAML file found: {in_file}")
+
+
 def enforce_json_config_dir(config_dir: str) -> None:
     """
     Ensure the files from config dir are in JSON format.

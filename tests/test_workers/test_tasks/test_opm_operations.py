@@ -1400,6 +1400,7 @@ def test_get_operator_package_list(mock_run_cmd, mock_gidp, tmpdir):
 
 
 @pytest.mark.parametrize("operators_in_db", ([], ['op1']))
+@mock.patch('iib.workers.tasks.opm_operations.opm_validate')
 @mock.patch('iib.workers.tasks.opm_operations.shutil.rmtree')
 @mock.patch('iib.workers.tasks.opm_operations.shutil.copytree')
 @mock.patch('iib.workers.tasks.opm_operations.os.path.exists')
@@ -1421,6 +1422,7 @@ def test_opm_registry_add_fbc_fragment_containerized(
     mock_exists,
     mock_copytree,
     mock_rmtree,
+    mock_opm_validate,
     operators_in_db,
 ):
     request_id = 1
@@ -1490,8 +1492,13 @@ def test_opm_registry_add_fbc_fragment_containerized(
     mock_copytree.assert_any_call(
         os.path.join('/tmp/fragment_path', 'op2'), os.path.join(from_index_configs_dir, 'op2')
     )
+    assert mock_opm_validate.call_args_list == [
+        mock.call('/tmp/fragment_path'),
+        mock.call(from_index_configs_dir),
+    ]
 
 
+@mock.patch('iib.workers.tasks.opm_operations.opm_validate')
 @mock.patch('iib.workers.tasks.utils._load_docker_config_auths')
 @mock.patch('iib.workers.tasks.utils.set_registry_auths')
 @mock.patch('iib.workers.tasks.opm_operations.shutil.copytree')
@@ -1507,6 +1514,7 @@ def test_opm_registry_add_fbc_fragment_containerized_scopes_overwrite_token(
     mock_copytree,
     mock_set_auths,
     mock_load_auths,
+    mock_opm_validate,
     tmp_path,
 ):
     """Fragment extraction authenticates same-namespace fragments only."""
@@ -1541,8 +1549,14 @@ def test_opm_registry_add_fbc_fragment_containerized_scopes_overwrite_token(
 
     # Extraction still runs for every fragment, inside that single window.
     assert mock_extract.call_count == 2
+    assert mock_opm_validate.call_args_list == [
+        mock.call('/tmp/fragment_path'),
+        mock.call('/tmp/fragment_path'),
+        mock.call('/tmp/dir/configs'),
+    ]
 
 
+@mock.patch('iib.workers.tasks.opm_operations.opm_validate')
 @mock.patch('iib.workers.tasks.utils.set_registry_auths')
 @mock.patch('iib.workers.tasks.opm_operations.shutil.copytree')
 @mock.patch('iib.workers.tasks.opm_operations.opm_migrate')
@@ -1556,6 +1570,7 @@ def test_opm_registry_add_fbc_fragment_containerized_without_from_index(
     mock_migrate,
     mock_copytree,
     mock_set_auths,
+    mock_opm_validate,
 ):
     """Without from_index there is no namespace to match, so no token is applied."""
     index_db_path = '/tmp/dir/index.db'
@@ -1573,3 +1588,134 @@ def test_opm_registry_add_fbc_fragment_containerized_without_from_index(
 
     mock_set_auths.assert_not_called()
     mock_extract.assert_called_once()
+    assert mock_opm_validate.call_args_list == [
+        mock.call('/tmp/fragment_path'),
+        mock.call('/tmp/dir/configs'),
+    ]
+
+
+@mock.patch('iib.workers.tasks.opm_operations.opm_validate')
+@mock.patch('iib.workers.tasks.opm_operations.set_request_state')
+@mock.patch('iib.workers.tasks.opm_operations.verify_operators_exists')
+@mock.patch('iib.workers.tasks.opm_operations.extract_fbc_fragment')
+def test_opm_registry_add_fbc_fragment_containerized_rejects_unparseable_yaml_before_copy(
+    mock_extract,
+    mock_verify,
+    mock_set_state,
+    mock_opm_validate,
+    tmp_path,
+):
+    """Bad fragment YAML fails before the existing package in the catalog is replaced."""
+    fragment_pkg = tmp_path / 'fragment' / 'op'
+    fragment_pkg.mkdir(parents=True)
+    src_yaml = fragment_pkg / 'catalog.yaml'
+    original = 'foo: [\n'
+    src_yaml.write_text(original)
+
+    dest_root = tmp_path / 'configs'
+    dest_pkg = dest_root / 'op'
+    dest_pkg.mkdir(parents=True)
+    kept = dest_pkg / 'kept.yaml'
+    kept.write_text('kept: true\n')
+
+    mock_extract.return_value = (str(tmp_path / 'fragment'), ['op'])
+    mock_verify.return_value = ([], str(tmp_path / 'index.db'))
+
+    with pytest.raises(IIBError, match='Failed to parse YAML content'):
+        opm_operations.opm_registry_add_fbc_fragment_containerized(
+            request_id=1,
+            temp_dir=str(tmp_path),
+            from_index_configs_dir=str(dest_root),
+            fbc_fragments=['quay.io/ns/fragment:v1'],
+            overwrite_from_index_token=None,
+        )
+
+    assert src_yaml.read_text() == original
+    assert kept.read_text() == 'kept: true\n'
+    assert not (dest_pkg / 'catalog.yaml').exists()
+    mock_opm_validate.assert_not_called()
+
+
+@mock.patch('iib.workers.tasks.opm_operations.opm_validate')
+@mock.patch('iib.workers.tasks.opm_operations.set_request_state')
+@mock.patch('iib.workers.tasks.opm_operations.verify_operators_exists')
+@mock.patch('iib.workers.tasks.opm_operations.extract_fbc_fragment')
+def test_opm_registry_add_fbc_fragment_containerized_rejects_opm_invalid_fragment_before_copy(
+    mock_extract,
+    mock_verify,
+    mock_set_state,
+    mock_opm_validate,
+    tmp_path,
+):
+    """Opm validate runs on the fragment before the catalog package is replaced."""
+    fragment_root = tmp_path / 'fragment'
+    fragment_pkg = fragment_root / 'op'
+    fragment_pkg.mkdir(parents=True)
+    src_yaml = fragment_pkg / 'catalog.yaml'
+    original = 'schema: olm.package\nname: example\n'
+    src_yaml.write_text(original)
+
+    dest_root = tmp_path / 'configs'
+    dest_pkg = dest_root / 'op'
+    dest_pkg.mkdir(parents=True)
+    kept = dest_pkg / 'kept.yaml'
+    kept.write_text('kept: true\n')
+
+    mock_extract.return_value = (str(fragment_root), ['op'])
+    mock_verify.return_value = ([], str(tmp_path / 'index.db'))
+    mock_opm_validate.side_effect = IIBError('opm validate failed')
+
+    with pytest.raises(IIBError, match='opm validate failed'):
+        opm_operations.opm_registry_add_fbc_fragment_containerized(
+            request_id=1,
+            temp_dir=str(tmp_path),
+            from_index_configs_dir=str(dest_root),
+            fbc_fragments=['quay.io/ns/fragment:v1'],
+            overwrite_from_index_token=None,
+        )
+
+    mock_opm_validate.assert_called_once_with(str(fragment_root))
+    assert src_yaml.read_text() == original
+    assert kept.read_text() == 'kept: true\n'
+    assert not (dest_pkg / 'catalog.yaml').exists()
+
+
+@mock.patch('iib.workers.tasks.opm_operations.opm_validate')
+@mock.patch('iib.workers.tasks.opm_operations.set_request_state')
+@mock.patch('iib.workers.tasks.opm_operations.verify_operators_exists')
+@mock.patch('iib.workers.tasks.opm_operations.extract_fbc_fragment')
+def test_opm_registry_add_fbc_fragment_containerized_validates_fragment_then_catalog(
+    mock_extract,
+    mock_verify,
+    mock_set_state,
+    mock_opm_validate,
+    tmp_path,
+):
+    """A parseable fragment is opm-validated, copied unchanged, then the catalog is validated."""
+    fragment_root = tmp_path / 'fragment'
+    fragment_pkg = fragment_root / 'op'
+    fragment_pkg.mkdir(parents=True)
+    src_yaml = fragment_pkg / 'catalog.yaml'
+    original = 'schema: olm.package\nname: example\n'
+    src_yaml.write_text(original)
+
+    dest_root = tmp_path / 'configs'
+    dest_root.mkdir()
+
+    mock_extract.return_value = (str(fragment_root), ['op'])
+    mock_verify.return_value = ([], str(tmp_path / 'index.db'))
+
+    opm_operations.opm_registry_add_fbc_fragment_containerized(
+        request_id=1,
+        temp_dir=str(tmp_path),
+        from_index_configs_dir=str(dest_root),
+        fbc_fragments=['quay.io/ns/fragment:v1'],
+        overwrite_from_index_token=None,
+    )
+
+    assert mock_opm_validate.call_args_list == [
+        mock.call(str(fragment_root)),
+        mock.call(str(dest_root)),
+    ]
+    assert src_yaml.read_text() == original
+    assert (dest_root / 'op' / 'catalog.yaml').read_text() == original

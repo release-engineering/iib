@@ -27,6 +27,7 @@ from iib.workers.tasks.fbc_utils import (
     get_catalog_dir,
     get_hidden_index_database,
     extract_fbc_fragment,
+    validate_yaml_config_dir,
 )
 from iib.workers.tasks.iib_static_types import BundleImage
 
@@ -1252,6 +1253,11 @@ def opm_registry_add_fbc_fragment_containerized(
             f'{i + 1}/{len(fbc_fragments)} to from_index',
         )
 
+        # Reject YAML that a later add/merge cannot parse, then opm-validate the
+        # fragment. Both run before this fragment replaces anything in the catalog.
+        validate_yaml_config_dir(fragment_path)
+        opm_validate(fragment_path)
+
         for fragment_operator in fragment_operators:
             # copy fragment_operator to from_index configs
             fragment_opr_src_path = os.path.join(fragment_path, fragment_operator)
@@ -1265,6 +1271,7 @@ def opm_registry_add_fbc_fragment_containerized(
             )
             shutil.copytree(fragment_opr_src_path, fragment_opr_dest_path)
 
+    opm_validate(from_index_configs_dir)
     return from_index_configs_dir, index_db_path_local, operators_in_db, all_fragment_operators
 
 
