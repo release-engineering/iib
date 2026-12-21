@@ -17,6 +17,7 @@ from iib.workers.tasks.fbc_utils import (
     enforce_json_config_dir,
     extract_directory_from_image_non_privileged,
     extract_fbc_fragment,
+    validate_yaml_config_dir,
     _serialize_datetime,
 )
 
@@ -523,6 +524,88 @@ def test_enforce_json_config_dir_raises_on_malformed_yaml_midstream(tmpdir):
     assert "partial.yaml" in str(exc_info.value)
     assert not os.path.exists(output_file)
     assert os.path.exists(input_file)
+
+
+def test_validate_yaml_config_dir_leaves_valid_yaml_and_ignores_json(tmpdir):
+    """YAML is parsed and left as-is. .json files are not read."""
+    yaml_file = os.path.join(tmpdir, "catalog.yaml")
+    json_file = os.path.join(tmpdir, "catalog.json")
+    yaml_bytes = b"schema: olm.package\nname: example\n"
+    json_bytes = b"this is not json"
+
+    with open(yaml_file, "wb") as w:
+        w.write(yaml_bytes)
+    with open(json_file, "wb") as w:
+        w.write(json_bytes)
+
+    validate_yaml_config_dir(str(tmpdir))
+
+    with open(yaml_file, "rb") as r:
+        assert r.read() == yaml_bytes
+    with open(json_file, "rb") as r:
+        assert r.read() == json_bytes
+
+
+def test_validate_yaml_config_dir_raises_on_unparseable_yaml(tmpdir):
+    """A .yaml file ruamel cannot consume fails and stays on disk unchanged."""
+    yaml_file = os.path.join(tmpdir, "catalog.yaml")
+    original = b"foo: [\n"
+
+    with open(yaml_file, "wb") as w:
+        w.write(original)
+
+    with pytest.raises(IIBError) as exc_info:
+        validate_yaml_config_dir(str(tmpdir))
+
+    assert "Failed to parse YAML content" in str(exc_info.value)
+    assert "catalog.yaml" in str(exc_info.value)
+    with open(yaml_file, "rb") as r:
+        assert r.read() == original
+
+
+def test_validate_yaml_config_dir_raises_on_empty_yaml(tmpdir):
+    """A 0-byte .yml file fails the same way enforce_json_config_dir does."""
+    yaml_file = os.path.join(tmpdir, "catalog.yml")
+    open(yaml_file, "w").close()
+
+    with pytest.raises(IIBError) as exc_info:
+        validate_yaml_config_dir(str(tmpdir))
+
+    assert "Empty YAML file found" in str(exc_info.value)
+    assert "catalog.yml" in str(exc_info.value)
+    assert os.path.getsize(yaml_file) == 0
+
+
+def test_validate_yaml_config_dir_raises_on_comments_only_yaml(tmpdir):
+    """A comment-only YAML file has no documents and fails as empty."""
+    yaml_file = os.path.join(tmpdir, "catalog.yaml")
+    original = b"# only a comment\n"
+
+    with open(yaml_file, "wb") as w:
+        w.write(original)
+
+    with pytest.raises(IIBError) as exc_info:
+        validate_yaml_config_dir(str(tmpdir))
+
+    assert "Empty YAML file found" in str(exc_info.value)
+    assert "catalog.yaml" in str(exc_info.value)
+    with open(yaml_file, "rb") as r:
+        assert r.read() == original
+    assert os.path.getsize(yaml_file) > 0
+
+
+def test_validate_yaml_config_dir_accepts_multiple_documents(tmpdir):
+    """A multi-document YAML file is fully parsed and left unchanged."""
+    yaml_file = os.path.join(tmpdir, "catalog.yaml")
+    original = b"foo: bar\n---\nbaz: qux\n"
+
+    with open(yaml_file, "wb") as w:
+        w.write(original)
+
+    validate_yaml_config_dir(str(tmpdir))
+
+    with open(yaml_file, "rb") as r:
+        assert r.read() == original
 
 
 def test_enforce_json_config_dir_raises_on_conflicting_yaml_and_yml(tmpdir):
